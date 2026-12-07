@@ -2,7 +2,7 @@ import { useState, useRef } from "react";
 import { ipc, type Sticker } from "../../lib/ipc";
 import { useLibraryMutation } from "../../lib/queries";
 
-export function NameEditor({ sticker }: { sticker: Sticker }) {
+export function NameEditor({ sticker, ai }: { sticker: Sticker; ai?: boolean }) {
   const [draft, setDraft] = useState<string | null>(null);
   const working = useRef(false);
   const mutation = useLibraryMutation((name: string) => ipc.setStickerName(sticker.id, name));
@@ -24,6 +24,7 @@ export function NameEditor({ sticker }: { sticker: Sticker }) {
         if (event.key === "Enter") { event.preventDefault(); void save(); }
         if (event.key === "Escape" && !working.current) { event.preventDefault(); setDraft(null); mutation.reset(); }
       }} />
+    {ai && draft === null && <span aria-label="AI 填写的名称" className="text-xs text-ink-secondary">AI</span>}
     {mutation.error && <p role="alert" className="text-xs text-ink-secondary">名称保存失败：{String(mutation.error)}</p>}
   </div>;
 }

@@ -5,6 +5,7 @@ use std::time::Duration;
 use sticker_core::Library;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
+mod ai;
 mod appearance;
 #[cfg(target_os = "macos")]
 mod autostart;
@@ -106,6 +107,7 @@ pub fn run() {
             eprintln!("启动时本地日志维护：{:?}", maintenance.elapsed());
             app.manage(Mutex::new(library));
             app.manage(imports::ImportState::default());
+            ai::start(app.handle());
             let staging = std::env::temp_dir()
                 .join(&app.config().identifier)
                 .join("staging");
@@ -160,6 +162,16 @@ pub fn run() {
             appearance::on_window_event(window, event);
         })
         .invoke_handler(tauri::generate_handler![
+            ai::settings::ai_settings,
+            ai::settings::set_ai_settings,
+            ai::ai_pending,
+            ai::enqueue_ai,
+            ai::cancel_ai,
+            ai::ai_status,
+            ai::ai_marks,
+            ai::ai_suggest,
+            ai::test_ai,
+            ai::undo_ai,
             commands::library_overview,
             commands::list_stickers,
             commands::list_stickers_page,

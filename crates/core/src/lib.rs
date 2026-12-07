@@ -3,6 +3,7 @@
 //! 不依赖 Tauri，界面经由 `src-tauri` 里的命令调用这里，可以脱离界面单独测试。
 //! 术语见docs/GLOSSARY.md。
 
+pub mod ai;
 mod db;
 mod deletion;
 mod device;

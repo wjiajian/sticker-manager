@@ -1,3 +1,5 @@
+import { useAi } from "./useAi";
+import { AiProgress } from "./AiProgress";
 import { XIcon } from "@phosphor-icons/react";
 import { useCallback, useRef, useState } from "react";
 import { ipc, type ImportStatus } from "../../lib/ipc";
@@ -13,9 +15,10 @@ export function ImportBar({ status, error, clearError }: { status: ImportStatus 
   const [actionError, setActionError] = useState<string | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const closeChooser = useCallback((restore = false) => { setChoosing(false); if (restore) trigger.current?.focus(); }, []);
+  const automatic = useAi().batches.filter(s => s.automatic && s.running);
   const report = status?.report;
   const problem = error ?? status?.error ?? actionError;
-  if ((!status?.running && dismissed && !error && !actionError) || (!status?.running && !report && !problem)) return null;
+  if (!automatic.length && ((!status?.running && dismissed && !error && !actionError) || (!status?.running && !report && !problem))) return null;
   return <section aria-label="导入结果" className="relative shrink-0 border-b border-line bg-detail px-6 py-3 text-xs">
     {status?.running ? <div className="flex items-center gap-3">
       <span role="status" className="shrink-0">正在导入 {status.progress.processed}/{status.progress.total}</span>
@@ -33,6 +36,7 @@ export function ImportBar({ status, error, clearError }: { status: ImportStatus 
       </div>}
       <button type="button" aria-label="关闭导入结果" title="关闭导入结果" className="shrink-0 rounded-sm p-1" onClick={() => { setDismissed(true); setChoosing(false); setActionError(null); clearError(); }}><XIcon size={16} /></button>
     </div>}
+    {automatic.map(batch => <AiProgress key={batch.batch} status={batch} />)}
     {problem && <p role="alert" className="mt-1 text-accent">{problem}</p>}
     {failures && !dismissed && !status?.running && <ul className="mt-2 max-h-40 overflow-y-auto select-text break-all text-ink-secondary">{report?.failures.map((failure, index) => <li key={index}>{failure.path}：{failure.message}</li>)}</ul>}
   </section>;

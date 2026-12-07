@@ -41,6 +41,7 @@ export function DetailPanel({ actions, sync }: { actions: StickerActions; sync?:
   const loading = !!selectedId && isPending;
   const skeleton = useDelayedLoading(loading, selectedId);
   const presence = useQuery({ queryKey: ["library", "sticker-sync", selectedId, sync?.lastSyncAt, sync?.target?.address], queryFn: selectedId && sync?.target && sticker?.deletedAt === null ? () => ipc.stickerSyncInfo(selectedId) : skipToken });
+  const marks = useQuery({ queryKey: ["library", "ai-marks", selectedId], queryFn: selectedId && sticker?.deletedAt === null ? () => ipc.aiMarks(selectedId) : skipToken });
   const unavailable = !sticker || sticker.deletedAt !== null;
   const drag = useDragOut((isPressed) => sticker ? actions.drag(sticker, isPressed) : Promise.resolve(), unavailable || actions.busy);
   const revealLabel = platform === "windows" ? "在资源管理器中显示" : "在访达中显示";
@@ -107,7 +108,7 @@ export function DetailPanel({ actions, sync }: { actions: StickerActions; sync?:
             )}
           </div>
           <div className="flex flex-col gap-1">
-            <NameEditor key={sticker.id} sticker={sticker} />
+            <NameEditor key={sticker.id} sticker={sticker} ai={marks.data?.name} />
             <p className="text-xs text-ink-secondary">
               {sticker.width} × {sticker.height} · {storageSize(sticker.byteSize)} · {new Date(sticker.addedAt).toLocaleDateString("zh-CN")} 添加
             </p>
@@ -146,7 +147,7 @@ export function DetailPanel({ actions, sync }: { actions: StickerActions; sync?:
             </Button>
           </div>}
           <StickerCategory key={`category-${sticker.id}`} sticker={sticker} />
-          <CaptionEditor key={`caption-${sticker.id}`} sticker={sticker} />
+          <CaptionEditor key={`caption-${sticker.id}`} sticker={sticker} marks={marks.data} />
           <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-xs">
             <dt className="text-ink-secondary">使用次数</dt>
             <dd>{sticker.usageCount.toLocaleString("zh-CN")} 次{sticker.usageDevices > 1 ? ` · ${sticker.usageDevices} 台设备合计` : ""}</dd>

@@ -6,7 +6,7 @@ import { platform } from "../../lib/platform";
 
 export function usePreferences() {
   const [open, setOpen] = useState(false);
-  const [focusSync, setFocusSync] = useState(false);
+  const [focusSection, setFocusSection] = useState<"sync" | "ai">();
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     // macOS 桌面版由菜单的 entry-preferences 统一处理 ⌘,。
@@ -15,14 +15,14 @@ export function usePreferences() {
       if (event.isComposing || event.keyCode === 229 || event.repeat || event.altKey || event.shiftKey) return;
       if (event.key === "," && (platform === "macos" ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)) {
         if (document.querySelector("dialog[open]")) return;
-        event.preventDefault(); setFocusSync(false); setOpen(true);
+        event.preventDefault(); setFocusSection(undefined); setOpen(true);
       }
     }
     if (!nativeShortcut) window.addEventListener("keydown", keydown);
     if (!isTauri()) return () => window.removeEventListener("keydown", keydown);
     let disposed = false;
     const listening = listen("open-preferences", () => {
-      if (!disposed) { setFocusSync(false); setOpen(true); }
+      if (!disposed) { setFocusSection(undefined); setOpen(true); }
       void ipc.takePreferencesRequest().catch((e: unknown) => { if (!disposed) setError(String(e)); });
     });
     void listening.then(() => ipc.takePreferencesRequest()).then((pending) => {
@@ -34,5 +34,5 @@ export function usePreferences() {
       void listening.then((cleanup) => cleanup(), () => {});
     };
   }, []);
-  return { open, setOpen, error, focusSync, show: (sync = false) => { setFocusSync(sync); setOpen(true); } };
+  return { open, setOpen, error, focusSection, show: (section?: "sync" | "ai") => { setFocusSection(section); setOpen(true); } };
 }

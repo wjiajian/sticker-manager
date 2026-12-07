@@ -11,6 +11,7 @@ import { platform } from "../../lib/platform";
 import { useLibraryOverview } from "../../lib/queries";
 import { useStatusEvent } from "../../lib/useStatusEvent";
 import { exportBusy, exportDismissed, startExport, useExportStore } from "../../stores/export";
+import { AiPreferences } from "./AiPreferences";
 import { BallSizeSetting } from "./BallSizeSetting";
 import { ExportStatusContent } from "./ExportBar";
 import { LibrarySettings } from "./LibrarySettings";
@@ -34,8 +35,8 @@ const sectionFor = {
   appearance: "appearance", autostart: "startup", ball: "ball", "auto-hide": "ball", directory: "library", move: "library", "auto-update": "update",
 } as const;
 
-export function PreferencesDialog({ onClose, sync, syncReadError, focusSync = false, update, updateReadError, onShowUpdate }: {
-  onClose: () => void; sync?: SyncStatus; syncReadError?: string; updateReadError?: string; focusSync?: boolean; update?: UpdateStatus; onShowUpdate: () => void;
+export function PreferencesDialog({ onClose, sync, syncReadError, focusSection, update, updateReadError, onShowUpdate }: {
+  onClose: () => void; sync?: SyncStatus; syncReadError?: string; updateReadError?: string; focusSection?: "sync" | "ai"; update?: UpdateStatus; onShowUpdate: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -70,6 +71,7 @@ export function PreferencesDialog({ onClose, sync, syncReadError, focusSync = fa
   const working = useRef(false);
   const [checkError, setCheckError] = useState<string | null>(null);
   const [savedFlash, setSavedFlash] = useState(false);
+  const [aiDraft, setAiDraft] = useState(false);
   const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const mounted = useRef(false);
   function flashSaved() {
@@ -83,7 +85,7 @@ export function PreferencesDialog({ onClose, sync, syncReadError, focusSync = fa
     mounted.current = true;
     const element = dialog.current!;
     element.showModal();
-    if (focusSync) jumpTo("sync", { focus: true, smooth: false });
+    if (focusSection) jumpTo(focusSection, { focus: true, smooth: false });
     else search.current?.focus();
     let disposed = false;
     let receivedEvent = false;
@@ -197,6 +199,7 @@ ${target.path}
     sync: syncReadError ? failure : !sync ? {} : sync.phase === "error" ? { ...failure, dot: "bg-accent" } : !sync.target ? { text: "未设置" }
       : { text: sync.phase === "syncing" && sync.progress?.total ? percentage(sync.progress.completed, sync.progress.total) : syncLabel(sync),
           dot: sync.phase === "synced" ? "bg-synced" : "bg-ink-secondary" },
+    ai: { text: settings?.ai?.enabled ? "开启" : "关闭" },
     library: move?.error ? failure : { text: location?.isCustom ? "自定义" : overview.data && `${overview.data.all} 张` },
     export: exports.status?.running ? { text: `${exports.status.progress.processed}/${exports.status.progress.total}` }
       : exports.error || (!exportDismissed(exports) && (exports.status?.error || exports.status?.report?.failures.length)) ? failure : {},
@@ -248,7 +251,7 @@ ${target.path}
           <span className="sr-only" role="status">{query.trim() && (matched.empty ? "没有找到匹配的设置" : `找到 ${matched.items.size} 项设置`)}</span>
           <div className="ml-auto flex shrink-0 items-center gap-3">
             <p id={`${title}-save`} className={`flex items-center gap-1 whitespace-nowrap text-xs ${moving ? "text-accent" : "text-ink-secondary"}`}>
-              {moving ? "正在移动仓库，完成或取消后才能关闭" : savedFlash ? <><CheckIcon size={16} aria-hidden className="text-synced" />已保存</> : "更改会自动保存"}
+              {moving ? "正在移动仓库，完成或取消后才能关闭" : aiDraft ? "接口配置待保存" : savedFlash ? <><CheckIcon size={16} aria-hidden className="text-synced" />已保存</> : "更改会自动保存"}
             </p>
             <button type="button" aria-label="关闭偏好设置" title="关闭偏好设置" disabled={moving} onClick={requestClose}
               className="interactive rounded-control p-2 hover:bg-hover active:scale-98 disabled:opacity-50"><XIcon size={16} aria-hidden /></button>
@@ -290,6 +293,9 @@ ${target.path}
           </SettingRow></PrefSection>
           <PrefSection {...page("sync")}><SettingRow item="sync" stacked>
             <SyncPreferences status={sync} readError={syncReadError} error={sectionErrors.sync} setError={message => setError("sync", message)} />
+          </SettingRow></PrefSection>
+          <PrefSection {...page("ai")}><SettingRow item="ai" stacked>
+            {settings && <AiPreferences config={settings.ai} moving={moving} onSaved={flashSaved} onDirty={setAiDraft} />}
           </SettingRow></PrefSection>
           <PrefSection {...page("library")}>
             <LibrarySettings location={location} move={move} busy={!!busy} exporting={exporting} error={sectionErrors.library} onError={libraryError}

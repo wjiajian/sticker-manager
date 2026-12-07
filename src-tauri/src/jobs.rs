@@ -12,6 +12,14 @@ pub struct JobGuard<'a> {
     job: Job,
 }
 impl LibraryJobs {
+    /// 短时间访问仓库；检查和操作期间不能开始移动。
+    pub fn stationary<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let jobs = self.0.lock().unwrap();
+        if jobs.contains(&Job::Move) {
+            return None;
+        }
+        Some(f())
+    }
     pub fn moving(&self) -> bool {
         self.0.lock().unwrap().contains(&Job::Move)
     }

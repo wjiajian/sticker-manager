@@ -145,6 +145,8 @@ impl Unseen {
     }
 }
 struct Runtime {
+    started_round: u64,
+    finished_round: u64,
     generation: u64,
     policy: PausePolicy,
     metered: bool,
@@ -240,6 +242,8 @@ pub fn start(app: AppHandle) {
     let policy = PausePolicy::for_config(config.as_ref(), metered);
     app.manage(Arc::new(SyncState {
         inner: Mutex::new(Runtime {
+            started_round: 0,
+            finished_round: 0,
             generation: 0,
             policy,
             metered,
@@ -301,6 +305,7 @@ pub fn start(app: AppHandle) {
                         .unwrap()
                         .0;
                 }
+                runtime.started_round += 1;
                 runtime.generation
             };
             let _running = state.run.lock().unwrap();
@@ -404,7 +409,9 @@ pub fn start(app: AppHandle) {
                 publish(&app, &state, generation, Phase::Unconfigured, None, None);
             }
             // 同步 I/O 自己耗时很长不当作一次唤醒；运行中收到的 requested/dirty 保留。
-            state.inner.lock().unwrap().schedule.last_wall = SystemTime::now();
+            let mut runtime = state.inner.lock().unwrap();
+            runtime.schedule.last_wall = SystemTime::now();
+            runtime.finished_round = runtime.started_round;
         }
     });
 }
@@ -743,6 +750,51 @@ pub async fn sync_status(app: AppHandle) -> Result<SyncStatus, String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+pub(crate) fn metered(app: &AppHandle) -> bool {
+    app.try_state::<Arc<SyncState>>()
+        .map_or_else(crate::metered::forced, |s| s.inner.lock().unwrap().metered)
+}
+#[derive(Clone, Copy)]
+pub(crate) struct RequestedRound {
+    generation: u64,
+    number: u64,
+}
+pub(crate) fn before_ai_batch(app: &AppHandle) -> Result<Option<RequestedRound>, String> {
+    let Some(config) = app.state::<SettingsState>().get().sync else {
+        return Ok(None);
+    };
+    // 用户暂停了同步就不强行同步，直接识别。
+    if config.paused {
+        return Ok(None);
+    }
+    let state = app.state::<Arc<SyncState>>();
+    let mut runtime = state.inner.lock().unwrap();
+    let ticket = RequestedRound {
+        number: runtime.started_round + 1,
+        generation: runtime.generation,
+    };
+    runtime.schedule.manual = true;
+    state.wake.notify_one();
+    Ok(Some(ticket))
+}
+pub(crate) fn ai_round_finished(app: &AppHandle, ticket: RequestedRound) -> Result<bool, String> {
+    let state = app.state::<Arc<SyncState>>();
+    let runtime = state.inner.lock().unwrap();
+    // 等待期间用户暂停同步：不再等这一轮，直接开始识别。
+    if runtime.policy.manual {
+        return Ok(true);
+    }
+    if runtime.generation != ticket.generation {
+        return Err("同步状态已变化，请重新开始识别".into());
+    }
+    if runtime.finished_round < ticket.number {
+        return Ok(false);
+    }
+    if runtime.status.error.is_some() {
+        return Err("同步失败，未开始识别".into());
+    }
+    Ok(true)
 }
 #[tauri::command]
 pub fn sync_now(app: AppHandle) {
@@ -1177,6 +1229,8 @@ mod pause_tests {
     use super::*;
     fn runtime() -> Runtime {
         Runtime {
+            started_round: 0,
+            finished_round: 0,
             generation: 7,
             policy: PausePolicy::default(),
             metered: false,

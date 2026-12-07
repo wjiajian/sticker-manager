@@ -42,6 +42,19 @@ impl FileCredentials {
     pub fn of(app: &AppHandle) -> Self {
         Self::new(&app.state::<SettingsState>().root())
     }
+    pub fn ai_key(&self, account: &str) -> Result<String, String> {
+        let _guard = FILE_LOCK.lock().unwrap();
+        Ok(self.load()?.remove(account).unwrap_or_default())
+    }
+    pub fn save_ai_key(&self, account: &str, key: &str) -> Result<(), String> {
+        if key.is_empty() {
+            return self.delete(account);
+        }
+        let _guard = FILE_LOCK.lock().unwrap();
+        let mut accounts = self.load()?;
+        accounts.insert(account.into(), key.into());
+        self.store(&accounts)
+    }
     fn load(&self) -> Result<BTreeMap<String, String>, String> {
         match fs::read(&self.path) {
             Ok(bytes) => serde_json::from_slice(&bytes)

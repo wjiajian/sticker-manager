@@ -4248,6 +4248,7 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 name = "sticker-core"
 version = "0.3.3"
 dependencies = [
+ "base64 0.22.1",
  "encoding_rs",
  "futures-util",
  "http",
@@ -4301,7 +4302,9 @@ dependencies = [
  "tauri-plugin-updater",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "url",
+ "uuid",
  "windows 0.62.2",
  "windows-core 0.62.2",
  "windows-sys 0.61.2",

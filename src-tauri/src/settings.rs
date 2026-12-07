@@ -38,6 +38,7 @@ pub struct Settings {
     pub ball_position: BallPosition,
     pub autostart_initialized: bool,
     pub sync: Option<SyncSettings>,
+    pub ai: crate::ai::AiSettings,
     pub auto_check_updates: bool,
     /// 用户在提示条上选了“忽略这个版本”的版本号；自动检查找到它时不再提示。
     pub ignored_update: Option<String>,
@@ -118,6 +119,7 @@ impl Default for Settings {
             },
             autostart_initialized: false,
             sync: None,
+            ai: Default::default(),
             auto_check_updates: true,
             ignored_update: None,
             sticker_tile_size: 104,

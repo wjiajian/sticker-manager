@@ -15,6 +15,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0006_drop_sync_deleted_objects.sql"),
     include_str!("migrations/0007_favorites_index.sql"),
     include_str!("migrations/0008_page_indexes.sql"),
+    include_str!("migrations/0009_ai_fields.sql"),
 ];
 const LATEST_VERSION: u32 = MIGRATIONS.len() as u32;
 

@@ -124,6 +124,9 @@ pub async fn run_with_report(
     *state.ball_started.lock().unwrap() = None;
     let _ = app.emit("import-status-changed", status.clone());
     drop(status);
+    if let Ok(report) = &result {
+        crate::ai::imported(&app, &report.added_ids);
+    }
     crate::sync::local_changed(&app);
     crate::commands::notify_library_changed(&app);
     result

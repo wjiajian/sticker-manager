@@ -96,7 +96,30 @@ export interface PreviewRequest {
   fade: boolean;
 }
 
+export type AiFormat = "auto" | "responses" | "chatCompletions";
+export interface AiOptions {
+  enabled: boolean; address: string; model: string; format: AiFormat;
+  fillNames: boolean; autoImport: boolean; pauseOnMetered: boolean;
+}
+export interface AiConfig extends AiOptions {
+  probe: { format: AiFormat | null; omitStore: boolean };
+}
+export interface AiStatus {
+  batch: string; automatic: boolean; running: boolean; cancelled: boolean; total: number; done: number;
+  captions: number; names: number; skipped: number; failed: number; message: string | null; error: string | null;
+}
+export interface Suggestion { text: string; name: string }
 export const ipc = {
+  aiSettings: () => invoke<AiConfig & { hasKey: boolean }>("ai_settings"),
+  setAiSettings: (options: AiOptions, key: string | null) => invoke<AiConfig & { hasKey: boolean }>("set_ai_settings", { options, key }),
+  aiPending: () => invoke<string[]>("ai_pending", { ids: null }),
+  enqueueAi: (ids: string[], allPending = false) => invoke<AiStatus>("enqueue_ai", { ids, allPending }),
+  cancelAi: (batch: string) => invoke<void>("cancel_ai", { batch }),
+  aiStatus: () => invoke<AiStatus[]>("ai_status"),
+  aiMarks: (id: string) => invoke<{ caption: boolean; name: boolean; defaultName: boolean }>("ai_marks", { id }),
+  aiSuggest: (id: string) => invoke<Suggestion>("ai_suggest", { id }),
+  testAi: () => invoke<AiFormat>("test_ai"),
+  undoAi: (batch: string) => invoke<number>("undo_ai", { batch }),
   showPreview: (sticker: PreviewSticker, anchor: { top: number; height: number }) => invoke<void>("show_preview", { sticker, anchor }),
   hidePreview: () => invoke<void>("hide_preview"),
   previewSession: () => invoke<PreviewRequest | null>("preview_session"),
@@ -195,6 +218,7 @@ export const ipc = {
 };
 
 export interface Settings {
+  ai: AiConfig;
   version: number;
   appearance: "system" | "light" | "dark";
   ballVisible: boolean;

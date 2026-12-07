@@ -1,4 +1,4 @@
-import { ArchiveIcon, ArrowCircleUpIcon, CloudIcon, ExportIcon, KeyboardIcon, PaletteIcon, PowerIcon, SmileyIcon } from "@phosphor-icons/react";
+import { SparkleIcon, ArchiveIcon, ArrowCircleUpIcon, CloudIcon, ExportIcon, KeyboardIcon, PaletteIcon, PowerIcon, SmileyIcon } from "@phosphor-icons/react";
 
 export const SECTIONS = [
   { id: "appearance", label: "外观", icon: PaletteIcon, items: [
@@ -17,6 +17,9 @@ export const SECTIONS = [
   ] },
   { id: "sync", label: "同步", icon: CloudIcon, items: [
     { id: "sync", label: "存储后端", keywords: ["云 文件夹 iCloud Dropbox WebDAV R2 S3 Cloudflare 设备名 流量 暂停 密码 凭据 管理配置"] },
+  ] },
+  { id: "ai", label: "AI 识别", icon: SparkleIcon, items: [
+    { id: "ai", label: "视觉模型", keywords: ["配文 名称 图片 导入 接口 格式 地址 模型 API Key 自动识别 Responses Chat Completions 流量 测试连接"] },
   ] },
   { id: "library", label: "仓库", icon: ArchiveIcon, items: [
     { id: "library-path", label: "仓库路径", keywords: ["位置 目录 文件夹 打开 访达 资源管理器 复制"] },

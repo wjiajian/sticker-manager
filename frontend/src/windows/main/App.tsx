@@ -4,6 +4,9 @@ import { isTauri } from "@tauri-apps/api/core";
 import { SyncDetails } from "./SyncDetails";
 import { ExportBar } from "./ExportBar";
 import { useExportStore, useExportEvents } from "../../stores/export";
+import { AiContext } from "./useAi";
+import { useStatusEvent } from "../../lib/useStatusEvent";
+import type { AiStatus } from "../../lib/ipc";
 import { ImportBar } from "./ImportBar";
 import { usePanelShortcut, usePanelShortcutEvents } from "../../lib/panelShortcut";
 import { ipc, type Sticker } from "../../lib/ipc";
@@ -31,6 +34,9 @@ export function App() {
   useExportEvents();
   const exportBatch = useExportStore(s => s.status?.batch ?? 0);
   const preferences = usePreferences();
+  const [batches, setBatches] = useState<AiStatus[]>([]);
+  const [aiError, setAiError] = useState("");
+  useStatusEvent("ai-status-changed", ipc.aiStatus, setBatches, setAiError);
   const sync = useSyncStatus();
   const update = useUpdate();
   const [anchor, setAnchor] = useState<{ button: HTMLButtonElement; above: boolean } | null>(null);
@@ -40,7 +46,7 @@ export function App() {
     setAnchor(null);
   }, []);
   function openSync(button: HTMLButtonElement, above = false) {
-    if (!sync.data?.target) { preferences.show(true); return; }
+    if (!sync.data?.target) { preferences.show("sync"); return; }
     setAnchor((old) => old?.button === button ? null : { button, above });
   }
   useEffect(() => {
@@ -81,11 +87,12 @@ export function App() {
   const eventError = useLibraryChangedEvents();
   const shortcut = usePanelShortcut();
   const shortcutEventError = usePanelShortcutEvents();
-  const status = [message, eventError, preferences.error, sync.error && String(sync.error), shortcut.data?.status === "failed" && shortcut.data.error, shortcutEventError, shortcut.error && String(shortcut.error)].filter(Boolean).join("\n");
+  const status = [message, aiError, eventError, preferences.error, sync.error && String(sync.error), shortcut.data?.status === "failed" && shortcut.data.error, shortcutEventError, shortcut.error && String(shortcut.error)].filter(Boolean).join("\n");
 
   return (
+    <AiContext.Provider value={{ batches, openSettings: () => preferences.show("ai") }}>
     <div className={`flex h-full flex-col ${dragging ? "outline-2 -outline-offset-2 outline-accent" : ""}`}>
-      {preferences.open && <PreferencesDialog onClose={() => preferences.setOpen(false)} sync={sync.data} syncReadError={sync.error ? String(sync.error) : undefined} focusSync={preferences.focusSync}
+      {preferences.open && <PreferencesDialog onClose={() => preferences.setOpen(false)} sync={sync.data} syncReadError={sync.error ? String(sync.error) : undefined} focusSection={preferences.focusSection}
         update={update.status} updateReadError={update.error ? String(update.error) : undefined} onShowUpdate={update.showDialog} />}
       {update.dialogOpen && <UpdateDialog status={update.status} onClose={update.closeDialog} />}
       <TitleBar busy={busy} onChoose={choose} onPaste={importing.paste} sync={sync.data} onSync={(button) => openSync(button)} />
@@ -96,13 +103,14 @@ export function App() {
       <ExportBar key={exportBatch} />
       <UndoBar actions={actions} />
       <UpdateBar status={update.status} onShow={update.showDialog} />
-      {anchor && sync.data?.target && !preferences.open && <SyncDetails status={sync.data} anchor={anchor.button} above={anchor.above} onClose={closeSync} onSettings={() => { closeSync(); preferences.show(true); }} />}
+      {anchor && sync.data?.target && !preferences.open && <SyncDetails status={sync.data} anchor={anchor.button} above={anchor.above} onClose={closeSync} onSettings={() => { closeSync(); preferences.show("sync"); }} />}
       <div className="flex min-h-0 flex-1">
         <Sidebar onPreferences={() => preferences.show()} sync={sync.data} onSync={(button) => openSync(button, true)} />
         <StickerGrid actions={actions} listing={visible} stickers={stickers} sortable={sortable} usage={usage}
-          sync={sync.data} busy={busy} onChoose={choose} onSyncSettings={() => preferences.show(true)} shortcutLabel={shortcut.data?.status === "active" ? shortcut.data.label : null} />
+          sync={sync.data} busy={busy} onChoose={choose} onSyncSettings={() => preferences.show("sync")} shortcutLabel={shortcut.data?.status === "active" ? shortcut.data.label : null} />
         <DetailPanel actions={actions} sync={sync.data} />
       </div>
     </div>
+    </AiContext.Provider>
   );
 }

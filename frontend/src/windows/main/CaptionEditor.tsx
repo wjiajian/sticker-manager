@@ -1,9 +1,10 @@
+import { AiSuggestion } from "./AiSuggestion";
 import { useRef } from "react";
 import { ipc, type Sticker } from "../../lib/ipc";
 import { useLibraryMutation } from "../../lib/queries";
 import { useUiStore } from "../../stores/ui";
 
-export function CaptionEditor({ sticker }: { sticker: Sticker }) {
+export function CaptionEditor({ sticker, marks }: { sticker: Sticker; marks?: { caption: boolean; defaultName: boolean } }) {
   const draft = useUiStore((state) => state.captionDrafts[sticker.id]);
   const setDraft = useUiStore((state) => state.setCaptionDraft);
   const working = useRef(false);
@@ -30,7 +31,7 @@ export function CaptionEditor({ sticker }: { sticker: Sticker }) {
   return (
     <div className="flex min-w-0 flex-col gap-2">
       <label className="flex min-w-0 flex-col gap-2">
-        <span className="text-xs font-semibold text-ink-secondary">配文</span>
+        <span className="text-xs font-semibold text-ink-secondary">配文{marks?.caption && draft === undefined && <span aria-label="AI 填写的配文" className="ml-2 font-normal">AI</span>}</span>
         <input
           value={readOnly ? sticker.caption ?? "" : draft ?? sticker.caption ?? ""}
           readOnly={readOnly || mutation.isPending}
@@ -51,6 +52,7 @@ export function CaptionEditor({ sticker }: { sticker: Sticker }) {
           className="min-w-0 rounded-control border border-line bg-surface px-3 py-2"
         />
       </label>
+      {!readOnly && <AiSuggestion sticker={sticker} defaultName={marks?.defaultName} editing={draft !== undefined || mutation.isPending} />}
       {mutation.error && <p role="alert" className="text-xs text-ink-secondary">配文保存失败：{String(mutation.error)}</p>}
     </div>
   );

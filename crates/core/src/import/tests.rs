@@ -23,6 +23,10 @@ fn deduplicates_content_and_owns_original_and_thumbnail() {
 
     let stickers = library.list_stickers(LibraryView::All).unwrap();
     let sticker = &stickers[0];
+    assert_eq!(
+        report.added_ids.as_slice(),
+        std::slice::from_ref(&sticker.id)
+    );
     assert!(Uuid::parse_str(&sticker.id).is_ok());
     assert_eq!(sticker.name, "收到");
     assert_eq!((sticker.width, sticker.height), (400, 200));
@@ -71,6 +75,7 @@ fn restores_deleted_sticker_without_losing_metadata() {
 
     let report = library.import_paths(std::slice::from_ref(&source));
     assert_eq!((report.added, report.existing, report.restored), (0, 1, 1));
+    assert!(report.added_ids.is_empty());
     assert!(report.failures.is_empty());
     let after = library.list_stickers(LibraryView::All).unwrap().remove(0);
     assert_eq!(before.id, after.id);

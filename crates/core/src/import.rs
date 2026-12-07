@@ -28,6 +28,8 @@ pub struct ImportReport {
     pub skipped: u32,
     pub failures: Vec<ImportFailure>,
     pub sticker_ids: Vec<String>,
+    #[serde(skip)]
+    pub added_ids: Vec<String>,
     pub cancelled: bool,
 }
 
@@ -196,7 +198,10 @@ impl Library {
                 report.existing += 1;
                 report.restored += u32::from(deleted);
             }
-            None => report.added += 1,
+            None => {
+                report.added += 1;
+                report.added_ids.push(id.clone());
+            }
         }
         report.sticker_ids.push(id);
         Ok(())
