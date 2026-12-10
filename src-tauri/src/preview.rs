@@ -361,7 +361,7 @@ mod native {
             .map_err(|e| e.to_string())?;
         #[cfg(target_os = "windows")]
         {
-            crate::desktop::set_preview_visible(&window, true)
+            crate::desktop::set_noactivate_visible(&window, true)
         }
         #[cfg(not(target_os = "windows"))]
         window.show().map_err(|e| e.to_string())
@@ -371,7 +371,7 @@ mod native {
         let window = app.get_webview_window("preview").ok_or("预览窗口不可用")?;
         #[cfg(target_os = "windows")]
         {
-            crate::desktop::set_preview_visible(&window, false)
+            crate::desktop::set_noactivate_visible(&window, false)
         }
         #[cfg(not(target_os = "windows"))]
         window.hide().map_err(|e| e.to_string())

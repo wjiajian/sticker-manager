@@ -2,11 +2,14 @@
 // All settings and WebView data belong to a fresh temporary test directory.
 // --autostart keeps the main window hidden; CDP input never moves the user's mouse.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 assert.equal(process.platform, "win32", "This test requires Windows and WebView2.");
 const root = await mkdtemp(join(tmpdir(), "sticker-ball-actions-"));
@@ -108,6 +111,87 @@ const invoke = (client, command, args = {}) => client.evaluate(
 const slider = "dialog[open] [data-section=ball]:not([hidden]) input[type=range]";
 const saved = async () => JSON.parse(await readFile(join(library, "local/settings.json"), "utf8"));
 const state = () => invoke(ball, "ball_state");
+const win32BallType = `
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class Win32Ball {
+  public delegate bool EnumProc(IntPtr hwnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+  [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+  public static IntPtr Find(uint targetPid) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((hwnd, _) => {
+      uint pid;
+      GetWindowThreadProcessId(hwnd, out pid);
+      if (pid != targetPid) return true;
+      var sb = new StringBuilder(64);
+      GetWindowText(hwnd, sb, sb.Capacity);
+      if (sb.ToString() == "\\u60ac\\u6d6e\\u7403") { found = hwnd; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+}
+'@`;
+async function ballWindowStyle(stripTransparent = false) {
+  const script = `${win32BallType}
+$hwnd = [Win32Ball]::Find(${app.pid})
+if ($hwnd -eq [IntPtr]::Zero) { throw "Ball HWND not found for pid ${app.pid}" }
+$ex = [Win32Ball]::GetWindowLongPtr($hwnd, -20).ToInt64()
+if ($${stripTransparent}) {
+  [void][Win32Ball]::SetWindowLongPtr($hwnd, -20, [IntPtr]($ex -band (-bnot 0x20L)))
+  $ex = [Win32Ball]::GetWindowLongPtr($hwnd, -20).ToInt64()
+}
+@{
+  visible = [Win32Ball]::IsWindowVisible($hwnd)
+  transparent = (($ex -band 0x20L) -ne 0)
+  layered = (($ex -band 0x80000L) -ne 0)
+  exStyle = $ex
+} | ConvertTo-Json -Compress`;
+  const { stdout } = await execFileAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]);
+  return JSON.parse(stdout.trim());
+}
+async function ensureNotHoveredOnBoot() {
+  if (!(await state()).hovered) return;
+  await stop();
+  await mkdir(join(library, "local"), { recursive: true });
+  await writeFile(join(library, "local/settings.json"), JSON.stringify({
+    version: 1,
+    ballVisible: true,
+    ballPosition: { display: "", edge: "left", y: 0.1 },
+  }));
+  await start();
+  assert.equal((await state()).hovered, false, "fallback position must not be under cursor");
+}
+async function verifyClickThrough() {
+  await ensureNotHoveredOnBoot();
+  const initial = await until(async () => {
+    const info = await ballWindowStyle();
+    return info.visible && info;
+  }, "ball visible on autostart");
+  assert.equal(initial.transparent, true, `autostart ball must set WS_EX_TRANSPARENT: ${JSON.stringify(initial)}`);
+  assert.equal(initial.layered, true, `autostart ball must set WS_EX_LAYERED: ${JSON.stringify(initial)}`);
+
+  await invoke(main, "set_ball_visible", { visible: false });
+  await until(async () => !(await ballWindowStyle()).visible, "ball hidden");
+  await invoke(main, "set_ball_visible", { visible: true });
+  const reshown = await until(async () => {
+    const info = await ballWindowStyle();
+    return info.visible && info;
+  }, "ball reshown");
+  assert.equal(reshown.transparent, true, `reshown ball must preserve WS_EX_TRANSPARENT: ${JSON.stringify(reshown)}`);
+  assert.equal(reshown.layered, true, `reshown ball must preserve WS_EX_LAYERED: ${JSON.stringify(reshown)}`);
+
+  const stripped = await ballWindowStyle(true);
+  assert.equal(stripped.transparent, false, "external style reset clears WS_EX_TRANSPARENT");
+  await until(async () => (await ballWindowStyle()).transparent, "tick restores WS_EX_TRANSPARENT");
+}
 async function sizeIs(size) {
   await until(async () => (await state()).size === size, `native ball size ${size}`);
   await until(async () => (await saved()).ballSize === size, `saved size ${size}`);
@@ -188,6 +272,7 @@ async function rapidAdjustments(cancelSecond) {
 
 try {
   await start();
+  await verifyClickThrough();
   await invoke(main, "set_ball_size", { size: 56 });
   await preferences();
   let position = await dragToMaximum();

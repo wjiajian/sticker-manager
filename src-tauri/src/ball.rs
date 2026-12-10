@@ -140,8 +140,9 @@ fn render(app: &AppHandle, r: &mut Runtime, settings: &Settings) -> Result<BallS
         r.last_frame = Some(frame.clone());
     }
     // 鼠标不在球上时整个窗口放行鼠标，透明区域的点击落到下面的窗口。
+    // Windows 核对 HWND 的实际 GWL_EXSTYLE，防止窗口显隐或框架样式同步抹掉穿透位。
     let accepts = r.hovered || r.press.is_some() || r.drop_label.is_some();
-    if r.accepts_mouse != Some(accepts) {
+    if cfg!(target_os = "windows") || r.accepts_mouse != Some(accepts) {
         native::set_accepts_mouse(app, accepts)?;
         r.accepts_mouse = Some(accepts);
     }
@@ -197,63 +198,76 @@ fn tick(app: &AppHandle) -> Result<(), String> {
         state.fast.store(false, Ordering::Relaxed);
         return Ok(());
     }
-    let (pointer, down) = desktop::pointer(app)?;
     let mut save = None;
     let mut clicked = false;
-    if let Some(press) = r.press {
-        let dx = pointer.x - press.pointer.x;
-        let dy = pointer.y - press.pointer.y;
-        if !r.dragging && dx.hypot(dy) > 4.0 * r.display.scale {
-            r.dragging = true;
-            panel::hide_panel(app.clone(), false)?;
-        }
-        if r.dragging {
-            r.center = Point {
-                x: press.center.x + dx,
-                y: press.center.y + dy,
-            };
-            if let Some(d) = geometry::display_at(&r.displays, r.center).cloned() {
-                r.display = d;
+    if let Ok((pointer, down)) = desktop::pointer(app) {
+        if let Some(press) = r.press {
+            let dx = pointer.x - press.pointer.x;
+            let dy = pointer.y - press.pointer.y;
+            if !r.dragging && dx.hypot(dy) > 4.0 * r.display.scale {
+                r.dragging = true;
+                panel::hide_panel(app.clone(), false)?;
             }
-        }
-        if !down {
             if r.dragging {
-                let (position, center) = geometry::snap(&r.display, r.center, metrics);
-                r.center = center;
-                r.edge = position.edge;
-                save = Some(position);
-            } else {
-                clicked = true;
+                r.center = Point {
+                    x: press.center.x + dx,
+                    y: press.center.y + dy,
+                };
+                if let Some(d) = geometry::display_at(&r.displays, r.center).cloned() {
+                    r.display = d;
+                }
             }
-            r.dragging = false;
-            r.press = None;
+            if !down {
+                if r.dragging {
+                    let (position, center) = geometry::snap(&r.display, r.center, metrics);
+                    r.center = center;
+                    r.edge = position.edge;
+                    save = Some(position);
+                } else {
+                    clicked = true;
+                }
+                r.dragging = false;
+                r.press = None;
+                r.idle_since = Instant::now();
+            }
+        }
+        let distance = (pointer.x - r.center.x).hypot(pointer.y - r.center.y);
+        let hit = if r.collapsed {
+            let frame = geometry::ball_frame(&r.display, r.center, r.edge, metrics);
+            geometry::collapsed(&r.display, &frame, r.center, r.edge, metrics)
+                .1
+                .contains(pointer)
+        } else {
+            distance
+                <= (if r.drop_label.is_some() {
+                    metrics.drop_hit_radius
+                } else {
+                    metrics.hit_radius
+                }) * r.display.scale
+        };
+        if hit != r.hovered {
+            r.hovered = hit;
             r.idle_since = Instant::now();
         }
-    }
-    let distance = (pointer.x - r.center.x).hypot(pointer.y - r.center.y);
-    let hit = if r.collapsed {
-        let frame = geometry::ball_frame(&r.display, r.center, r.edge, metrics);
-        geometry::collapsed(&r.display, &frame, r.center, r.edge, metrics)
-            .1
-            .contains(pointer)
+        state.fast.store(
+            r.press.is_some()
+                || r.drop_label.is_some()
+                || distance <= metrics.fast_radius * r.display.scale,
+            Ordering::Relaxed,
+        );
     } else {
-        distance
-            <= (if r.drop_label.is_some() {
-                metrics.drop_hit_radius
-            } else {
-                metrics.hit_radius
-            }) * r.display.scale
-    };
-    if hit != r.hovered {
-        r.hovered = hit;
-        r.idle_since = Instant::now();
+        // 开机登录切换、锁屏或 UAC 安全桌面期间无法读取鼠标位置；复位悬停并继续同步窗口穿透。
+        if r.dragging {
+            r.center = geometry::edge_center(&r.display, r.edge, settings.ball_position.y, metrics);
+        }
+        if r.hovered || r.press.is_some() || r.dragging {
+            r.hovered = false;
+            r.press = None;
+            r.dragging = false;
+            r.idle_since = Instant::now();
+        }
+        state.fast.store(r.drop_label.is_some(), Ordering::Relaxed);
     }
-    state.fast.store(
-        r.press.is_some()
-            || r.drop_label.is_some()
-            || distance <= metrics.fast_radius * r.display.scale,
-        Ordering::Relaxed,
-    );
     let import_progress = crate::imports::ball_progress(app).is_some();
     if import_progress {
         r.collapsed = false;
@@ -558,16 +572,20 @@ mod native {
         #[cfg(target_os = "windows")]
         let builder = builder.disable_drag_drop_handler();
         let window = builder.build()?;
+        window.set_ignore_cursor_events(true)?;
         #[cfg(target_os = "windows")]
         if let Err(error) = crate::windows_drop::install(&window) {
             eprintln!("悬浮球外部拖入不可用，可使用主窗口导入：{error}");
         }
-        #[cfg(not(target_os = "windows"))]
-        let _ = window;
         Ok(())
     }
     pub fn set_visible(app: &AppHandle, visible: bool) -> Result<(), String> {
         let w = app.get_webview_window("ball").ok_or("悬浮球不可用")?;
+        #[cfg(target_os = "windows")]
+        {
+            crate::desktop::set_noactivate_visible(&w, visible)
+        }
+        #[cfg(not(target_os = "windows"))]
         (if visible { w.show() } else { w.hide() }).map_err(|e| e.to_string())
     }
     pub fn set_accepts_mouse(app: &AppHandle, accepts: bool) -> Result<(), String> {
@@ -576,21 +594,19 @@ mod native {
         {
             use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+                GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW,
             };
             let handle = w.hwnd().map_err(|e| e.to_string())?.0;
             // 仅切换鼠标穿透。通用样式更新会再次 show 窗口，可能打断拖入源的焦点。
-            // SAFETY: 悬浮球 tick 和 OLE 回调均在 UI 线程，HWND 由应用持有。
+            // SAFETY: HWND 属于应用常驻持有的悬浮球窗口，调用方均持有 BallState::runtime 锁。
             unsafe {
                 let style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
-                let next = if accepts {
-                    style & !(WS_EX_TRANSPARENT as isize)
-                } else {
-                    style | (WS_EX_TRANSPARENT | WS_EX_LAYERED) as isize
-                };
-                SetLastError(0);
-                if SetWindowLongPtrW(handle, GWL_EXSTYLE, next) == 0 && GetLastError() != 0 {
-                    return Err(std::io::Error::last_os_error().to_string());
+                let next = super::mouse_ex_style(style, accepts);
+                if next != style {
+                    SetLastError(0);
+                    if SetWindowLongPtrW(handle, GWL_EXSTYLE, next) == 0 && GetLastError() != 0 {
+                        return Err(std::io::Error::last_os_error().to_string());
+                    }
                 }
             }
             Ok(())
@@ -598,5 +614,49 @@ mod native {
         #[cfg(not(target_os = "windows"))]
         w.set_ignore_cursor_events(!accepts)
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn mouse_ex_style(style: isize, accepts: bool) -> isize {
+    #[cfg(target_os = "windows")]
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TRANSPARENT};
+    #[cfg(not(target_os = "windows"))]
+    const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+    #[cfg(not(target_os = "windows"))]
+    const WS_EX_LAYERED: u32 = 0x0008_0000;
+
+    if accepts {
+        style & !(WS_EX_TRANSPARENT as isize)
+    } else {
+        style | (WS_EX_TRANSPARENT | WS_EX_LAYERED) as isize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_ex_style_restores_layered_click_through_when_stripped() {
+        const LAYERED: isize = 0x0008_0000;
+        const TRANSPARENT: isize = 0x0000_0020;
+        const TOPMOST_NOACTIVATE: isize = 0x0800_0008;
+
+        // Tao 重写 GWL_EXSTYLE 后可能既没有 WS_EX_TRANSPARENT 也没有 WS_EX_LAYERED。
+        let pass_through = mouse_ex_style(TOPMOST_NOACTIVATE, false);
+        assert_eq!(pass_through, TOPMOST_NOACTIVATE | LAYERED | TRANSPARENT);
+
+        // 悬停或接收拖放时只去掉 WS_EX_TRANSPARENT，保留其余扩展样式。
+        let interactive = mouse_ex_style(pass_through, true);
+        assert_eq!(interactive & TRANSPARENT, 0);
+        assert_ne!(interactive & LAYERED, 0);
+        assert_eq!(interactive & TOPMOST_NOACTIVATE, TOPMOST_NOACTIVATE);
+
+        // 离开球体或样式被外部重置后再次恢复穿透。
+        assert_eq!(
+            mouse_ex_style(interactive, false),
+            TOPMOST_NOACTIVATE | LAYERED | TRANSPARENT
+        );
     }
 }
