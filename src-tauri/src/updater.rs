@@ -394,13 +394,15 @@ async fn download_and_install(app: &AppHandle, mut update: Update) -> Result<(),
                 fallback.download_url
             );
             fallback.timeout = Some(DOWNLOAD_TIMEOUT);
-            *app.state::<UpdateState>().update.lock().unwrap() = Some(fallback.clone());
             modify(app, |status| {
                 status.downloaded = 0;
                 status.total = None;
             });
+            let bytes = download(app, &fallback).await.map_err(describe)?;
+            // 兜底包下载并通过签名校验后才替换状态里的 Update；失败时重试仍从原渠道开始。
+            *app.state::<UpdateState>().update.lock().unwrap() = Some(fallback.clone());
             update = fallback;
-            download(app, &update).await.map_err(describe)?
+            bytes
         }
         Err(error) => return Err(describe(error)),
     };

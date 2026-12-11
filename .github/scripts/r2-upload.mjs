@@ -14,7 +14,9 @@
 //   发版 workflow 分三段：--only=binaries 传版本目录，发 GitHub Release，最后 --only=manifests 切换清单。
 //   两种模式都要给齐二进制和清单，本地校验全部通过后才发第一个请求；
 // - 版本目录不可变：已有同名对象且内容（x-amz-meta-sha256）不同时报错，相同时跳过，便于重跑同一次构建；
-// - 清单不回退：R2 上的清单版本比本次新时报错。确有需要时用 R2_ALLOW_OVERWRITE / R2_ALLOW_ROLLBACK 放行。
+// - 清单不回退：R2 上的清单版本比本次新时报错。确有需要时用 R2_ALLOW_OVERWRITE / R2_ALLOW_ROLLBACK 放行；
+// - 检查和写入之间用条件写入（If-None-Match: * / If-Match: <ETag>）防止并发覆盖：收到 412 时重新读远端，
+//   内容与本次相同（例如上次尝试其实已经写入、只是响应超时）就当作成功，否则报冲突。放行开关打开时不带条件头。
 import { createHash, createHmac } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
@@ -29,7 +31,7 @@ const IMMUTABLE = "public, max-age=31536000, immutable";
 /** 单次请求的超时；连接卡住时进入重试，而不是一直挂到 job 超时。 */
 export const DEFAULT_TIMEOUT_MS = 5 * 60_000;
 const ONLY = new Set(["all", "binaries", "manifests"]);
-const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const SEMVER = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
 
 /** 扩展名到对象元数据；download 表示面向浏览器下载，附加 Content-Disposition。顺序按最长后缀优先。 */
 const BINARY_TYPES = [
@@ -158,12 +160,12 @@ const objectUrl = (endpoint, bucket, key) => `${endpoint.replace(/\/+$/, "")}/${
  * 发送一个签名请求，accept 里的状态码直接返回，408、429、5xx、网络错误和超时按指数退避重试，
  * 其余状态码立即失败。每次重试重新签名，避免时间戳过期；每次尝试单独计时（timeoutMs，0 表示不限）。
  */
-async function sendSigned({ method, url, key, action, body, headers = {}, credentials, accept, attempts = 4, retryDelayMs = 1000, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = fetch, sleep = defaultSleep, log = console.log }) {
+async function sendSigned({ method, url, key, action, body, headers = {}, credentials, accept, attempts = 4, retryDelayMs = 1000, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = fetch, sleep = defaultSleep, now = () => new Date(), log = console.log }) {
   const payloadHash = sha256Hex(body ?? "");
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      const signed = signRequest({ method, url, headers, payloadHash, ...credentials });
+      const signed = signRequest({ method, url, headers, payloadHash, ...credentials, date: now() });
       const init = { method, headers: signed };
       if (body !== undefined) init.body = body;
       if (timeoutMs > 0) init.signal = AbortSignal.timeout(timeoutMs);
@@ -191,9 +193,16 @@ async function sendSigned({ method, url, key, action, body, headers = {}, creden
   throw lastError;
 }
 
-/** PUT 一个对象，失败时按指数退避重试。 */
+const isConditional = (headers = {}) => Object.keys(headers).some((name) => ["if-match", "if-none-match"].includes(name.toLowerCase()));
+
+/**
+ * PUT 一个对象，失败时按指数退避重试。返回 HTTP 状态码；带 If-Match / If-None-Match 时
+ * 412（条件不满足）原样返回给调用方判断，不重试。
+ */
 export async function putObject({ endpoint, bucket, key, body, headers, ...options }) {
-  await sendSigned({ ...options, method: "PUT", url: objectUrl(endpoint, bucket, key), key, action: "上传", body, headers, accept: (status) => status >= 200 && status < 300 });
+  const conditional = isConditional(headers);
+  const response = await sendSigned({ ...options, method: "PUT", url: objectUrl(endpoint, bucket, key), key, action: "上传", body, headers, accept: (status) => (status >= 200 && status < 300) || (conditional && status === 412) });
+  return response.status;
 }
 
 /** HEAD 一个对象：不存在时返回 null，存在时返回响应头。 */
@@ -202,10 +211,10 @@ export async function headObject({ endpoint, bucket, key, ...options }) {
   return response.status === 404 ? null : response.headers;
 }
 
-/** GET 一个对象：不存在时返回 null，存在时返回内容。 */
+/** GET 一个对象：不存在时返回 null，存在时返回内容和 ETag（服务端没给时为 null）。 */
 export async function getObject({ endpoint, bucket, key, ...options }) {
   const response = await sendSigned({ ...options, method: "GET", url: objectUrl(endpoint, bucket, key), key, action: "读取", accept: (status) => status === 200 || status === 404 });
-  return response.status === 404 ? null : response.body;
+  return response.status === 404 ? null : { body: response.body, etag: response.headers.get("etag") };
 }
 
 /** 清单里的每个下载地址都必须指向本次上传到 R2 的文件。 */
@@ -257,14 +266,17 @@ async function assertBinaryUploaded({ item, ...options }) {
   }
 }
 
-/** 清单不回退：R2 上已有更新的版本时报错，除非 allowRollback。 */
+/**
+ * 清单不回退：R2 上已有更新的版本时报错，除非 allowRollback。返回写入清单时要带的条件头：
+ * 远端没有清单时 If-None-Match: *，有清单时 If-Match: <ETag>；allowRollback 时不检查也不带条件头。
+ */
 async function assertNoRollback({ item, version, allowRollback, ...options }) {
-  if (allowRollback) return;
+  if (allowRollback) return {};
   const existing = await getObject({ ...options, key: item.key });
-  if (!existing) return;
+  if (!existing) return { "if-none-match": "*" };
   let remote;
   try {
-    remote = JSON.parse(existing.toString("utf8")).version;
+    remote = JSON.parse(existing.body.toString("utf8")).version;
     assertVersion(remote);
   } catch (error) {
     throw new Error(`无法读出 R2 上 ${item.key} 的版本号（${error.message}）；确认要覆盖时设置 R2_ALLOW_ROLLBACK=1（或 --allow-rollback）`);
@@ -272,6 +284,23 @@ async function assertNoRollback({ item, version, allowRollback, ...options }) {
   if (compareVersions(version, remote) < 0) {
     throw new Error(`R2 上的 ${item.key} 已是 ${remote}，比本次的 ${version} 新，拒绝回退；确实要回退时设置 R2_ALLOW_ROLLBACK=1（或 --allow-rollback）`);
   }
+  return existing.etag ? { "if-match": existing.etag } : {};
+}
+
+/**
+ * 条件写入收到 412：可能是上次尝试其实已经写入（响应超时后重试），也可能是别的发布并发写了。
+ * 重新读远端，内容与本次相同就当作成功，否则报冲突。
+ */
+async function confirmAfterConflict({ item, ...options }) {
+  if (item.kind === "binary") {
+    const existing = await headObject({ ...options, key: item.key });
+    const remote = existing?.get("x-amz-meta-sha256");
+    if (remote === item.sha256) return;
+    throw new Error(`写入 ${item.key} 时条件不满足（HTTP 412）：检查之后有别的发布写入了内容不同的对象（R2 上 sha256 为 ${remote ?? "缺失"}，本次为 ${item.sha256}），拒绝覆盖。${OVERWRITE_HINT}`);
+  }
+  const existing = await getObject({ ...options, key: item.key });
+  if (existing && existing.body.equals(item.body)) return;
+  throw new Error(`写入 ${item.key} 时条件不满足（HTTP 412）：检查之后有别的发布修改了清单，拒绝覆盖；请确认 R2 上的清单后重跑`);
 }
 
 /**
@@ -307,7 +336,8 @@ export async function uploadRelease({ files, version, endpoint, bucket, publicBa
   // 先做完全部远端检查再写，冲突时一个对象都不动。只要传了清单（含第一段 --only=binaries），
   // 就先检查回退，避免旧分支误发版时先改了版本目录和 GitHub Release 到第三段才报错；
   // 只补传历史二进制时不传清单文件，不受影响。
-  for (const item of manifests) await assertNoRollback({ ...remote, item, version, allowRollback });
+  const conditions = new Map();
+  for (const item of manifests) conditions.set(item, await assertNoRollback({ ...remote, item, version, allowRollback }));
   const pending = [];
   if (uploadBinaries) {
     for (const item of binaries) {
@@ -321,10 +351,24 @@ export async function uploadRelease({ files, version, endpoint, bucket, publicBa
 
   const uploaded = [];
   for (const item of pending) {
-    const headers = item.kind === "binary" ? { ...item.headers, "x-amz-meta-sha256": item.sha256 } : item.headers;
-    await putObject({ ...remote, key: item.key, body: item.body, headers });
+    let headers;
+    if (item.kind === "binary") {
+      // binaryNeedsUpload 只在对象不存在或 allowOverwrite 时放行，所以不放行覆盖时要求对象仍不存在。
+      headers = { ...item.headers, "x-amz-meta-sha256": item.sha256 };
+      if (!allowOverwrite) headers["if-none-match"] = "*";
+    } else {
+      // 刚传过二进制时可能已过去好几分钟，重新检查回退并取最新的 ETag。
+      if (uploaded.length > 0) conditions.set(item, await assertNoRollback({ ...remote, item, version, allowRollback }));
+      headers = { ...item.headers, ...conditions.get(item) };
+    }
+    const status = await putObject({ ...remote, key: item.key, body: item.body, headers });
+    if (status === 412) {
+      await confirmAfterConflict({ ...remote, item });
+      log(`R2 上的 ${item.key} 已是本次的内容（条件写入返回 412），视为已上传`);
+    } else {
+      log(`已上传 ${item.key}（${item.body.length} 字节）`);
+    }
     uploaded.push(item.key);
-    log(`已上传 ${item.key}（${item.body.length} 字节）`);
   }
   return uploaded;
 }

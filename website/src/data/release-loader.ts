@@ -75,7 +75,7 @@ export const WINDOWS: Platform = {
 };
 
 /** 与 .github/scripts/r2-upload.mjs 的版本号规则一致，整串匹配。 */
-export const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+export const VERSION_PATTERN = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/;
 
 const REQUEST_TIMEOUT = 10_000;
 

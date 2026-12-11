@@ -69,8 +69,10 @@ test('the cache-busting value defaults to the current time', async () => {
 });
 
 test('the manifest version must be a whole semantic version', async () => {
-  for (const version of ['1.2.3', '1.2.3-beta.1']) assert.ok(VERSION_PATTERN.test(version), version);
-  for (const version of ['1.2.3/../x', '1.2.3 ', '1.2', 'v1.2.3', '1.2.3-', '1.2.3+build']) {
+  for (const version of ['1.2.3', '1.2.3-beta.1', '0.0.0', '1.2.3-0a', '1.2.3-rc.0', '1.2.3-x-y.1']) {
+    assert.ok(VERSION_PATTERN.test(version), version);
+  }
+  for (const version of ['1.2.3/../x', '1.2.3 ', '1.2', 'v1.2.3', '1.2.3-', '1.2.3+build', '01.2.3', '1.02.3', '1.2.03', '1.2.3-01', '1.2.3-rc.01', '1.2.3-..', '1.2.3-.1', '1.2.3-1.']) {
     assert.ok(!VERSION_PATTERN.test(version), version);
   }
   const warnings: string[] = [];

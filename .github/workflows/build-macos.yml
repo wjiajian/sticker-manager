@@ -153,16 +153,32 @@ jobs:
 
       # 第二段：GitHub Release。新建时用 CHANGELOG 对应小节作说明；已存在时只覆盖上传 DMG、更新包和 latest.json，不改说明。
       # 另一个平台可能刚好同时建了同一个 tag，create 失败时改为上传附件。
+      # 往已有 Release 上传前先确认远端 tag 指向本次提交，避免把两个提交的产物混进同一个 Release。
       - if: inputs.release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: v${{ steps.version.outputs.value }}
         run: |
           files=(target/release/bundle/release/*.dmg target/release/bundle/updater/*)
+          verify_tag() {
+            # 附注 tag 会多一行 ^{}（指向的提交），按引用名排序在最后，所以取最后一行。
+            local sha
+            sha=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/${TAG}^{}" | tail -n 1 | cut -f1)
+            if [ -z "$sha" ]; then
+              echo "::error::远端没有 tag $TAG，Release 创建失败不是因为另一个平台刚创建，请查看上面 gh 的报错"
+              exit 1
+            fi
+            if [ "$sha" != "$GITHUB_SHA" ]; then
+              echo "::error::远端 tag $TAG 指向 $sha，本次构建的提交是 $GITHUB_SHA，拒绝把两个提交的产物传到同一个 Release"
+              exit 1
+            fi
+          }
           if gh release view "$TAG" >/dev/null 2>&1; then
+            verify_tag
             gh release upload "$TAG" "${files[@]}" --clobber
           elif ! gh release create "$TAG" "${files[@]}" --target "$GITHUB_SHA" --title "$TAG" --notes-file target/release/bundle/release-notes.md; then
-            echo "::warning::创建 Release $TAG 失败，可能另一个平台刚创建，改为上传附件"
+            echo "::warning::创建 Release $TAG 失败，可能另一个平台刚创建，确认 tag 后改为上传附件"
+            verify_tag
             gh release upload "$TAG" "${files[@]}" --clobber
           fi
 

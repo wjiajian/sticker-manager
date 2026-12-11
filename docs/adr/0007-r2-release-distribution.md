@@ -44,12 +44,13 @@ releases/
 
 - **上传顺序**：分三段，前一段全部成功才进入下一段：
   1. R2 版本目录 `releases/v<版本>/*`（`r2-upload.mjs --only=binaries`）；
-  2. GitHub Release（新建或覆盖上传附件，含 GitHub 用清单）；
+  2. GitHub Release（新建或覆盖上传附件，含 GitHub 用清单；往已有 Release 上传前先用 `git ls-remote` 确认远端 tag 指向本次提交，不一致直接失败）；
   3. R2 清单 `releases/latest/latest*.json`（`r2-upload.mjs --only=manifests`）。
 
   R2 清单最后切换，保证客户端读到新清单时两个通道的安装包都已就位，R2 下载失败回退 GitHub 时也不会 404。两段 R2 上传都要给齐二进制和清单，清单在第一次网络请求前就完成本地校验；只传清单时还会确认版本目录里已是本次构建的文件。
 - **版本目录不可变**：二进制上传时附带 `x-amz-meta-sha256`。上传前先 `HEAD`：不存在就上传；已存在且哈希相同就跳过，重跑同一次构建是安全的；哈希不同或没有哈希元数据时直接失败，除非设置 `R2_ALLOW_OVERWRITE=1`（或 `--allow-overwrite`），覆盖后必须清除 Cloudflare 边缘缓存。
 - **清单不回退**：上传清单前先 `GET` R2 上的现有清单，按 SemVer 2.0 比较，本次版本更旧时直接失败，除非设置 `R2_ALLOW_ROLLBACK=1`（或 `--allow-rollback`）。
+- **条件写入**：检查和写入之间用条件头防止并发覆盖：二进制带 `If-None-Match: *`；清单在远端不存在时带 `If-None-Match: *`，存在时带检查时读到的 `If-Match: <ETag>`（刚传过二进制时先重新读一次）。收到 412 时重新读远端，内容与本次相同（例如上次尝试已写入、只是响应超时）就视为成功，否则报冲突。设置了放行开关时不带条件头。
 - **超时与并发**：每次请求单独限时 5 分钟，超时和网络错误、408、429、5xx 一样按指数退避重新签名重试；两个构建 workflow 的 job 限时 60 分钟，同一平台的发布运行用 `concurrency` 排队，不取消正在上传的那次。
 - **对象元数据**：
   - `releases/v<版本>/*` 设为 `Cache-Control: public, max-age=31536000, immutable`；按扩展名设置 `Content-Type`（`.dmg` 为 `application/x-apple-diskimage`，`.app.tar.gz` 为 `application/gzip`，`.exe` 为 `application/vnd.microsoft.portable-executable`，`.zip` 为 `application/zip`）；面向浏览器下载的安装包（`.dmg`、`.exe`、`.zip`）附加 `Content-Disposition: attachment; filename="<文件名>"`。

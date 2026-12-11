@@ -155,19 +155,39 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # 第二段：GitHub Release。另一个平台可能刚好同时建了同一个 tag，create 失败时改为上传附件。
+      # 往已有 Release 上传前先确认远端 tag 指向本次提交，避免把两个提交的产物混进同一个 Release。
       - if: inputs.release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: v${{ steps.version.outputs.value }}
         run: |
           $files = @(Get-ChildItem 'target/release/bundle/release/*' | ForEach-Object FullName)
+          function Assert-TagCommit {
+            # 附注 tag 会多一行 ^{}（指向的提交），按引用名排序在最后，所以取最后一行。
+            $lines = @(git ls-remote --tags origin "refs/tags/$($env:TAG)" "refs/tags/$($env:TAG)^{}")
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::查询远端 tag $($env:TAG) 失败"
+              exit 1
+            }
+            $sha = if ($lines.Count -gt 0) { ($lines[-1] -split "`t")[0].Trim() } else { '' }
+            if (-not $sha) {
+              Write-Host "::error::远端没有 tag $($env:TAG)，Release 创建失败不是因为另一个平台刚创建，请查看上面 gh 的报错"
+              exit 1
+            }
+            if ($sha -ne $env:GITHUB_SHA) {
+              Write-Host "::error::远端 tag $($env:TAG) 指向 $sha，本次构建的提交是 $($env:GITHUB_SHA)，拒绝把两个提交的产物传到同一个 Release"
+              exit 1
+            }
+          }
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {
+            Assert-TagCommit
             gh release upload $env:TAG @files --clobber
           } else {
             gh release create $env:TAG @files --target $env:GITHUB_SHA --title $env:TAG --notes-file target/release/bundle/release-notes.md
             if ($LASTEXITCODE -ne 0) {
-              Write-Host "::warning::创建 Release $($env:TAG) 失败，可能另一个平台刚创建，改为上传附件"
+              Write-Host "::warning::创建 Release $($env:TAG) 失败，可能另一个平台刚创建，确认 tag 后改为上传附件"
+              Assert-TagCommit
               gh release upload $env:TAG @files --clobber
             }
           }

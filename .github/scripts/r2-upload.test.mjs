@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,11 @@ const EMPTY_SHA256 = sha256("");
 const PUBLIC = "https://dl.example.com";
 const credentials = { accessKeyId: "test-key", secretAccessKey: "test-secret" };
 const quiet = () => {};
+/** 每次调用前进一秒的时钟，让同一请求的每次重试签出不同的 x-amz-date。 */
+const tickingClock = (start = Date.parse("2026-01-02T03:04:05Z")) => {
+  let calls = 0;
+  return () => new Date(start + 1000 * calls++);
+};
 
 // AWS S3 文档里 SigV4 的示例（Signature Version 4 › Examples），独立校验签名算法。
 test("SigV4 matches the AWS S3 documentation examples", () => {
@@ -147,18 +152,27 @@ async function withServer(respond, run) {
   }
 }
 
-/** 内存里的桶：PUT 记下内容和 x-amz-meta-sha256，HEAD/GET 按记录回答，overrides 可以预置对象或改写某个请求。 */
+/**
+ * 内存里的桶：PUT 记下内容和 x-amz-meta-sha256，HEAD/GET 按记录回答，ETag 是内容的 sha256。
+ * PUT 遵守 If-None-Match: * 和 If-Match，条件不满足时返回 412。overrides 可以预置对象或改写某个请求。
+ */
 function store(objects = new Map(), override = () => undefined) {
+  const etagOf = (object) => `"${sha256(object.body)}"`;
   const respond = (request, all) => {
     const custom = override(request, all);
     if (custom !== undefined) return custom;
-    if (request.method === "PUT") {
-      objects.set(request.path, { body: request.body, sha256: request.headers["x-amz-meta-sha256"] });
-      return 200;
-    }
     const object = objects.get(request.path);
+    if (request.method === "PUT") {
+      const ifNoneMatch = request.headers["if-none-match"];
+      const ifMatch = request.headers["if-match"];
+      if (ifNoneMatch === "*" && object) return 412;
+      if (ifMatch !== undefined && (!object || etagOf(object) !== ifMatch)) return 412;
+      const stored = { body: request.body, sha256: request.headers["x-amz-meta-sha256"] };
+      objects.set(request.path, stored);
+      return { status: 200, headers: { etag: etagOf(stored) } };
+    }
     if (!object) return 404;
-    const headers = object.sha256 ? { "x-amz-meta-sha256": object.sha256 } : {};
+    const headers = { etag: etagOf(object), ...(object.sha256 ? { "x-amz-meta-sha256": object.sha256 } : {}) };
     return { status: 200, headers, body: object.body };
   };
   respond.objects = objects;
@@ -203,7 +217,11 @@ test("uploads all binaries before the manifest with signed, verified requests", 
         `GET ${MANIFEST_KEY}`,
         `HEAD ${DMG_KEY}`,
         `HEAD ${ARCHIVE_KEY}`,
-        ...keys.map((key) => `PUT /bucket/${key}`),
+        `PUT ${DMG_KEY}`,
+        `PUT ${ARCHIVE_KEY}`,
+        // 传完二进制后重新检查清单，拿到写入时用的最新条件。
+        `GET ${MANIFEST_KEY}`,
+        `PUT ${MANIFEST_KEY}`,
       ]);
       for (const request of requests) {
         assert.ok(request.signatureOk, `signature of ${request.method} ${request.path}`);
@@ -211,10 +229,12 @@ test("uploads all binaries before the manifest with signed, verified requests", 
       }
       const [dmg, archive, manifest] = requests.filter((r) => r.method === "PUT");
       for (const binary of [dmg, archive]) {
-        assert.match(binary.headers.authorization, /SignedHeaders=cache-control;(content-disposition;)?content-type;host;x-amz-content-sha256;x-amz-date;x-amz-meta-sha256,/);
+        assert.match(binary.headers.authorization, /SignedHeaders=cache-control;(content-disposition;)?content-type;host;if-none-match;x-amz-content-sha256;x-amz-date;x-amz-meta-sha256,/);
         assert.equal(binary.headers["x-amz-meta-sha256"], sha256(binary.body));
+        assert.equal(binary.headers["if-none-match"], "*");
       }
-      assert.match(manifest.headers.authorization, /SignedHeaders=cache-control;content-type;host;x-amz-content-sha256;x-amz-date,/);
+      assert.match(manifest.headers.authorization, /SignedHeaders=cache-control;content-type;host;if-none-match;x-amz-content-sha256;x-amz-date,/);
+      assert.equal(manifest.headers["if-none-match"], "*", "no live manifest yet, so the write requires it to stay absent");
       assert.equal(manifest.headers["x-amz-meta-sha256"], undefined);
       assert.equal(dmg.body.toString(), "dmg bytes");
       assert.equal(dmg.headers["content-type"], "application/x-apple-diskimage");
@@ -248,10 +268,15 @@ test("retries 5xx and 429 with fresh signatures, then gives up", async () => {
   }), async ({ endpoint, requests }) => {
     await withRelease(async ({ files }) => {
       const log = [];
-      await assert.rejects(upload(endpoint, files, { attempts: 3, log: (line) => log.push(line) }), /HTTP 503/);
+      await assert.rejects(upload(endpoint, files, { attempts: 3, now: tickingClock(), log: (line) => log.push(line) }), /HTTP 503/);
       const paths = puts(requests).map((path) => path.replace("/bucket/releases/v1.2.3/sticker-manager_1.2.3_aarch64", ""));
       assert.deepEqual(paths, [".dmg", ".dmg", ".dmg", ".app.tar.gz", ".app.tar.gz", ".app.tar.gz"]);
       assert.ok(requests.every((r) => r.signatureOk));
+      for (const key of [DMG_KEY, ARCHIVE_KEY]) {
+        const attempts = requests.filter((r) => r.method === "PUT" && r.path === key);
+        assert.equal(new Set(attempts.map((r) => r.headers["x-amz-date"])).size, 3, `fresh x-amz-date per retry of ${key}`);
+        assert.equal(new Set(attempts.map((r) => r.headers.authorization)).size, 3, `fresh signature per retry of ${key}`);
+      }
       assert.equal(log.filter((line) => line.includes("后重试")).length, 4);
     });
   });
@@ -285,6 +310,7 @@ test("retries network errors with exponential backoff", async () => {
 
 test("a stalled request times out and is retried with a fresh signature", async () => {
   const signatures = [];
+  const dates = [];
   const delays = [];
   await putObject({
     endpoint: "https://acct.r2.cloudflarestorage.com",
@@ -297,16 +323,20 @@ test("a stalled request times out and is retried with a fresh signature", async 
     retryDelayMs: 10,
     timeoutMs: 20,
     log: quiet,
+    now: tickingClock(),
     sleep: async (ms) => delays.push(ms),
     fetchImpl: (url, init) => {
       assert.ok(init.signal instanceof AbortSignal, "each attempt carries an abort signal");
       signatures.push(init.headers.authorization);
+      dates.push(init.headers["x-amz-date"]);
       if (signatures.length === 3) return Promise.resolve(new Response("", { status: 200 }));
       // 模拟卡住的连接：只在超时后失败。
       return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
     },
   });
   assert.equal(signatures.length, 3);
+  assert.equal(new Set(signatures).size, 3, "every retry is signed afresh");
+  assert.equal(new Set(dates).size, 3);
   assert.deepEqual(delays, [10, 20]);
 });
 
@@ -461,12 +491,15 @@ test("allows promoting the same or a newer manifest version", async () => {
 test("HEAD and GET are retried on 5xx and fail fast on 403", async () => {
   await withServer(store(new Map(), (request, all) => {
     if (request.method === "GET") return all.filter((r) => r.method === "GET").length === 1 ? 502 : undefined;
+    if (request.method === "HEAD" && request.path === DMG_KEY) return all.filter((r) => r.method === "HEAD" && r.path === DMG_KEY).length === 1 ? 502 : undefined;
     if (request.method === "HEAD" && request.path === ARCHIVE_KEY) return 403;
     return undefined;
   }), async ({ endpoint, requests }) => {
     await withRelease(async ({ files }) => {
       await assert.rejects(upload(endpoint, files), /查询 releases\/v1.2.3\/sticker-manager_1.2.3_aarch64.app.tar.gz 失败：HTTP 403/);
       assert.equal(requests.filter((r) => r.method === "GET").length, 2);
+      assert.equal(requests.filter((r) => r.method === "HEAD" && r.path === DMG_KEY).length, 2, "HEAD is retried after a 502");
+      assert.equal(requests.filter((r) => r.method === "HEAD" && r.path === ARCHIVE_KEY).length, 1, "HEAD fails fast on 403");
       assert.deepEqual(puts(requests), []);
     });
   });
@@ -484,11 +517,102 @@ test("compares versions per SemVer 2.0", () => {
   assert.throws(() => compareVersions("1.2.3x", "1.2.3"), /版本号不合法/);
 });
 
+test("versions follow strict SemVer 2.0 syntax", () => {
+  for (const version of ["0.0.0", "1.2.3", "1.2.3-0", "1.2.3-0a", "1.2.3-rc.0", "1.2.3-alpha-1.x-y", "10.20.30"]) {
+    assert.equal(compareVersions(version, version), 0, version);
+  }
+  for (const version of ["01.2.3", "1.02.3", "1.2.03", "1.2.3-01", "1.2.3-rc.01", "1.2.3-..", "1.2.3-.1", "1.2.3-1.", "1.2.3-", "1.2.3+build", "1.2.3-a+b"]) {
+    assert.throws(() => compareVersions(version, "1.2.3"), /版本号不合法/, version);
+  }
+});
+
+test("a binary created by someone else between HEAD and PUT is a conflict unless identical", async () => {
+  for (const [label, racer, ok] of [["different", "racing bytes", false], ["identical", "dmg bytes", true]]) {
+    const objects = new Map();
+    let raced = false;
+    const respond = store(objects, (request) => {
+      if (request.method === "PUT" && request.path === DMG_KEY && !raced) {
+        raced = true;
+        objects.set(DMG_KEY, { body: Buffer.from(racer), sha256: sha256(racer) });
+      }
+      return undefined;
+    });
+    await withServer(respond, async ({ endpoint, requests }) => {
+      await withRelease(async ({ files }) => {
+        if (ok) {
+          assert.equal((await upload(endpoint, files)).length, 3, label);
+          assert.ok(requests.some((r) => r.method === "HEAD" && r.path === DMG_KEY && requests.indexOf(r) > 2), "re-checked after 412");
+        } else {
+          await assert.rejects(upload(endpoint, files), /HTTP 412.*sha256/);
+          assert.equal(objects.get(DMG_KEY).body.toString(), racer, "the concurrent object is kept");
+          assert.ok(!puts(requests).includes(MANIFEST_KEY), "the manifest is not written after a conflict");
+        }
+        assert.equal(requests.find((r) => r.method === "PUT" && r.path === DMG_KEY).headers["if-none-match"], "*");
+      });
+    });
+  }
+});
+
+test("a manifest changed between GET and PUT is a conflict unless identical", async () => {
+  const live = Buffer.from(JSON.stringify({ version: "1.2.2" }));
+  for (const [label, sameBytes] of [["different", false], ["identical", true]]) {
+    const objects = new Map([[MANIFEST_KEY, { body: live }]]);
+    let raced = false;
+    await withServer(store(objects, (request) => {
+      if (request.method === "PUT" && request.path === MANIFEST_KEY && !raced) {
+        raced = true;
+        const body = sameBytes ? request.body : Buffer.from(JSON.stringify({ version: "1.2.4" }));
+        objects.set(MANIFEST_KEY, { body });
+      }
+      return undefined;
+    }), async ({ endpoint, requests }) => {
+      await withRelease(async ({ files }) => {
+        await upload(endpoint, files, { only: "binaries" });
+        requests.length = 0;
+        const manifest = readFileSync(files[0]);
+        if (sameBytes) {
+          assert.deepEqual(await upload(endpoint, files, { only: "manifests" }), ["releases/latest/latest.json"], label);
+          assert.ok(objects.get(MANIFEST_KEY).body.equals(manifest));
+        } else {
+          await assert.rejects(upload(endpoint, files, { only: "manifests" }), /HTTP 412.*修改了清单/);
+          assert.equal(JSON.parse(objects.get(MANIFEST_KEY).body).version, "1.2.4", "the concurrent manifest is kept");
+        }
+        const put = requests.find((r) => r.method === "PUT");
+        assert.equal(put.headers["if-match"], `"${sha256(live)}"`, "the write is conditional on the ETag that was checked");
+        assert.deepEqual(requests.slice(-1).map((r) => r.method), ["GET"], "a 412 is followed by reading the live manifest");
+      });
+    });
+  }
+});
+
+test("override switches write unconditionally", async () => {
+  const oldDmg = { body: Buffer.from("old dmg"), sha256: sha256("old dmg") };
+  const newer = { body: Buffer.from(JSON.stringify({ version: "1.3.0" })) };
+  const respond = store(new Map([[DMG_KEY, oldDmg], [MANIFEST_KEY, newer]]));
+  await withServer(respond, async ({ endpoint, requests }) => {
+    await withRelease(async ({ files }) => {
+      assert.equal((await upload(endpoint, files, { allowOverwrite: true, allowRollback: true })).length, 3);
+      for (const put of requests.filter((r) => r.method === "PUT")) {
+        assert.equal(put.headers["if-none-match"], undefined, put.path);
+        assert.equal(put.headers["if-match"], undefined, put.path);
+      }
+      assert.ok(!requests.some((r) => r.method === "GET"), "allowRollback skips the manifest check");
+      assert.equal(respond.objects.get(DMG_KEY).body.toString(), "dmg bytes");
+      assert.equal(JSON.parse(respond.objects.get(MANIFEST_KEY).body).version, "1.2.3");
+    });
+  });
+});
+
 test("parses CLI flags and environment switches", () => {
+  const parsed = (overrides) => ({ files: ["a"], only: "all", allowOverwrite: false, allowRollback: false, ...overrides });
   assert.deepEqual(parseArgs(["a.dmg", "--only=binaries", "latest.json"]), { files: ["a.dmg", "latest.json"], only: "binaries", allowOverwrite: false, allowRollback: false });
-  assert.deepEqual(parseArgs(["--allow-overwrite", "--allow-rollback", "a"]).allowOverwrite, true);
-  assert.equal(parseArgs(["a"], { R2_ALLOW_OVERWRITE: "1", R2_ALLOW_ROLLBACK: "1" }).allowRollback, true);
-  assert.equal(parseArgs(["a"], { R2_ALLOW_OVERWRITE: "0" }).allowOverwrite, false);
+  assert.deepEqual(parseArgs(["--allow-overwrite", "--allow-rollback", "a"]), parsed({ allowOverwrite: true, allowRollback: true }));
+  assert.deepEqual(parseArgs(["--allow-overwrite", "a"]), parsed({ allowOverwrite: true }));
+  assert.deepEqual(parseArgs(["--allow-rollback", "a"]), parsed({ allowRollback: true }));
+  assert.deepEqual(parseArgs(["a"], { R2_ALLOW_OVERWRITE: "1", R2_ALLOW_ROLLBACK: "1" }), parsed({ allowOverwrite: true, allowRollback: true }));
+  assert.deepEqual(parseArgs(["a"], { R2_ALLOW_OVERWRITE: "1" }), parsed({ allowOverwrite: true }));
+  assert.deepEqual(parseArgs(["a"], { R2_ALLOW_ROLLBACK: "1" }), parsed({ allowRollback: true }));
+  assert.deepEqual(parseArgs(["a"], { R2_ALLOW_OVERWRITE: "0", R2_ALLOW_ROLLBACK: "true" }), parsed());
   assert.throws(() => parseArgs(["--only=latest"]), /--only/);
   assert.throws(() => parseArgs(["--force"]), /不认识的参数/);
 });
