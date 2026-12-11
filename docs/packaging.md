@@ -29,7 +29,12 @@ CI=true pnpm --dir frontend tauri build --bundles app,dmg
 两个 workflow 都先安装依赖、做类型检查、核对版本号，再打包。Windows 的可以勾选 `validate`，额外运行 Rust 格式检查、Clippy 和测试。`release`（“发布到 Release”）决定发不发版：
 
 - **不勾选**：只构建，产物在运行详情页的 Artifacts 里下载，保留 14 天。
-- **勾选**：先把安装包、更新包和 R2 用更新清单上传到 Cloudflare R2（见下文 [R2 分发](#r2-分发)），全部成功后再以 `v<版本号>` 为 tag 创建 Release，tag 指向所选分支的最新提交，说明取 CHANGELOG 里该版本的小节。缺少 R2 凭证时在打包前直接失败，R2 上传失败时也不会再发 Release，避免只发出半边渠道。Release 已存在时只覆盖上传附件，不改说明；旧名字的附件要手动删除。两个平台的更新清单都上传齐全后会触发一次「部署官网」，让官网首屏显示新版本并直链到新安装包。
+- **勾选**：分三段发布，前一段失败就停下（见下文 [R2 分发](#r2-分发)）：
+  1. 把安装包和更新包上传到 Cloudflare R2 的版本目录；
+  2. 以 `v<版本号>` 为 tag 创建 Release，tag 指向所选分支的最新提交，说明取 CHANGELOG 里该版本的小节。Release 已存在时只覆盖上传附件，不改说明；另一个平台刚好同时创建了同一个 tag 时也改为上传附件。往已有 Release 上传前会确认远端 tag 指向本次提交，不一致时失败，不会把两个提交的产物混进同一个 Release。旧名字的附件要手动删除；
+  3. 两边都成功后才切换 R2 上的更新清单。
+
+  缺少 R2 凭证时在打包前直接失败，避免只发出半边渠道。两个平台的更新清单都上传齐全后会触发一次「部署官网」，让官网首屏显示新版本并直链到新安装包。同一平台的两次发布会排队执行，不会同时上传；job 限时 60 分钟。
 
 | | macOS | Windows |
 |---|---|---|
@@ -42,14 +47,14 @@ CI=true pnpm --dir frontend tauri build --bundles app,dmg
 
 ## 检查更新与签名密钥
 
-应用按顺序尝试两个更新端点（`plugins.updater.endpoints`），第一个连不上、超时（每个端点 15 秒）或返回错误状态码时换下一个：
+应用按顺序尝试两个更新端点（`plugins.updater.endpoints`），第一个连不上、超时（每个端点 15 秒）或返回错误状态码时换下一个。CI 构建更新包时按 `R2_PUBLIC_BASE_URL` 重写主端点，下表是默认值：
 
 | | 主端点（R2） | 兜底端点（GitHub Releases） |
 |---|---|---|
 | macOS | `https://dl.wjiajian.dpdns.org/releases/latest/latest.json` | `https://github.com/wjiajian/sticker-manager/releases/latest/download/latest.json` |
 | Windows | `https://dl.wjiajian.dpdns.org/releases/latest/latest-windows.json` | `https://github.com/wjiajian/sticker-manager/releases/latest/download/latest-windows.json` |
 
-两套清单共用同一份签名和更新说明，只是下载地址各自指向本通道：R2 清单里的更新包在 R2，GitHub 清单里的在 GitHub，R2 整体不可用时从清单到更新包都走 GitHub。0.3.3 及更早的版本只认 GitHub 端点，靠 GitHub 双写升级到新版本后自动改用 R2。
+两套清单共用同一份签名和更新说明，只是下载地址各自指向本通道：R2 清单里的更新包在 R2，GitHub 清单里的在 GitHub，R2 整体不可用时从清单到更新包都走 GitHub。清单从 R2 读到了、更新包却下载失败（连不上、超时或错误状态码）时，应用改从 GitHub 端点重新读清单，确认是同一个版本后从 GitHub 下载；签名校验失败不会换通道。0.3.3 及更早的版本只认 GitHub 端点，靠 GitHub 双写升级到新版本后自动改用 R2。
 
 更新包用 Tauri 的更新签名密钥签名（minisign，与 Apple 签名和 Windows 代码签名都无关），公钥写在 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`，应用只安装签名对得上的更新包。打包时 Tauri 会把版本号写进签名，配置里开了 `requireSignedVersion`，清单声称的版本必须与签名里的一致，旧版本的更新包不能冒充新版本来降级。
 
@@ -80,7 +85,14 @@ releases/
     sticker-manager_<版本>_windows-x64-portable.zip
 ```
 
-上传由 [`.github/scripts/r2-upload.mjs`](../.github/scripts/r2-upload.mjs) 完成：零依赖的 S3 SigV4 `PUT`，带 `x-amz-content-sha256` 校验和重试。它先上传 `releases/v<版本>/` 下的全部文件，都成功后才上传 `releases/latest/` 下的清单，任何一个安装包失败都不会动清单；上传前还会核对清单的版本号，以及下载地址是否指向本次上传到 R2 的文件，防止误传 GitHub 用清单。对象元数据：
+上传由 [`.github/scripts/r2-upload.mjs`](../.github/scripts/r2-upload.mjs) 完成：零依赖的 S3 SigV4 请求，带 `x-amz-content-sha256` 校验，每次请求限时 5 分钟，超时、网络错误、408、429 和 5xx 按指数退避重试。
+
+- workflow 分两次调用：`--only=binaries` 上传 `releases/v<版本>/`，GitHub Release 发好后再用 `--only=manifests` 上传 `releases/latest/` 下的清单。不带 `--only` 时按同样顺序一次传完。两种方式都要给齐安装包和清单，上传前核对清单的版本号，以及下载地址是否指向本次上传到 R2 的文件，防止误传 GitHub 用清单；只传清单时还会确认版本目录里已是本次构建的文件。
+- **版本目录不可变**：安装包和更新包带 `x-amz-meta-sha256` 元数据。R2 上已有同名文件且哈希相同时跳过，重跑同一次构建没有问题；哈希不同或没有这项元数据时报错，见 [重传同一版本](#重传同一版本)。
+- **清单不回退**：R2 上现有清单的版本比本次新时报错。确实要回退（例如撤回有问题的版本）时设置 `R2_ALLOW_ROLLBACK=1` 或加 `--allow-rollback`。
+- **条件写入**：写入时带 `If-None-Match: *`（二进制、尚不存在的清单）或 `If-Match: <ETag>`（已有清单），检查之后有别的发布写入时 R2 返回 412。脚本会重新读远端，内容与本次相同就视为成功，否则报冲突，查明后重跑。放行开关打开时不带条件头。
+
+对象元数据：
 
 | 对象 | Content-Type | Cache-Control | Content-Disposition |
 |---|---|---|---|
@@ -102,7 +114,7 @@ releases/
 | Secret | `R2_ACCESS_KEY_ID` | R2 API Token 的 Access Key ID |
 | Secret | `R2_SECRET_ACCESS_KEY` | R2 API Token 的 Secret Access Key |
 | Variable | `R2_BUCKET` | 可选，默认 `sticker-manager-releases` |
-| Variable | `R2_PUBLIC_BASE_URL` | 可选，默认 `https://dl.wjiajian.dpdns.org`；同时用于清单里的下载地址和官网直链 |
+| Variable | `R2_PUBLIC_BASE_URL` | 可选，默认 `https://dl.wjiajian.dpdns.org`；同时用于客户端内置的主更新端点、清单里的下载地址和官网直链 |
 
 R2 API Token 只授予 `sticker-manager-releases` 这一个桶的 `Object Read & Write` 权限，不与其他项目共用。三个 Secret 缺任何一个，勾选发布的构建都会在打包前失败。
 
@@ -134,11 +146,15 @@ R2 API Token 只授予 `sticker-manager-releases` 这一个桶的 `Object Read &
      "$dir"/sticker-manager_"$version"_* "$dir/r2/latest.json" "$dir/r2/latest-windows.json"
    ```
 
+   回填的对象带哈希元数据，之后重跑这条命令会跳过已有文件。更早没有元数据的对象再次上传会被拒绝，确认要覆盖时在命令前加 `R2_ALLOW_OVERWRITE=1`。
+
    然后连续运行两次 `curl -sS -o /dev/null -D - https://dl.wjiajian.dpdns.org/releases/latest/latest.json`（Cloudflare 对 `HEAD` 请求不入缓存，需用 `GET` 验证），确认第二次请求的响应头出现 `cf-cache-status: HIT`，再手动运行一次「部署官网」。
 
 ### 重传同一版本
 
-`releases/v<版本>/` 视为不可变，边缘缓存 1 年。出了问题尽量递增补丁号重新发版。确实要用同一个版本号重新勾选发布时，workflow 会覆盖 R2 上的对象，但 Cloudflare 边缘仍可能返回旧文件，而新清单里的签名对应新文件，客户端会因签名不符拒绝安装。上传后必须到 Caching › Configuration › Purge Cache 按 URL 清除这个版本目录下重传过的文件，以及 `releases/latest/` 下对应的清单。
+`releases/v<版本>/` 视为不可变，边缘缓存 1 年。出了问题尽量递增补丁号重新发版。重跑同一次构建（文件内容相同）不受影响；内容不同时上传脚本默认报错，因为 Cloudflare 边缘仍可能返回旧文件，而新清单里的签名对应新文件，客户端会因签名不符拒绝安装。
+
+确实要用同一个版本号重传不同的文件时，给上传步骤加环境变量 `R2_ALLOW_OVERWRITE=1`（本地调用也可以加 `--allow-overwrite`）。上传后必须到 Caching › Configuration › Purge Cache 按 URL 清除这个版本目录下重传过的文件，以及 `releases/latest/` 下对应的清单。
 
 ## 首次打开
 

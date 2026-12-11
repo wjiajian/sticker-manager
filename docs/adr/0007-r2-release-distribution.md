@@ -36,11 +36,22 @@ releases/
     1. `https://dl.wjiajian.dpdns.org/releases/latest/latest-windows.json`
     2. `https://github.com/wjiajian/sticker-manager/releases/latest/download/latest-windows.json`
 - `src-tauri/src/updater.rs` 的清单检查超时 `CHECK_TIMEOUT` 调整为 15 秒（下载超时仍为 15 分钟），减少主端点异常时等待切换到兜底端点的时间。
+- 清单读到了但更新包下载失败时也要能兜底：插件在检查阶段只从第一个可用端点取一份 `Update`，下载时只用它的地址。`updater.rs` 在下载遇到网络错误或错误状态码（`Error::Reqwest`、`Error::Network`）时，改从与下载地址不同源的其余端点重新检查，确认给出的是同一个版本号后从那里重新下载；签名校验失败、签名版本不符等错误不换通道。
+- CI 构建更新包时用 `--config` 按 `R2_PUBLIC_BASE_URL` 重写 `plugins.updater.endpoints`（R2 在前、GitHub 在后），改这个变量时客户端端点、R2 清单和官网直链一起变；配置文件里的地址是默认值。
 - `0.3.3` 及更早版本只内置 GitHub 端点，依赖 GitHub 双写正常升级到新版本，升级完成后自动切换至 R2 主通道。
 
 ## 上传顺序、缓存头与 Cloudflare 规则
 
-- **上传顺序**：必须先上传 `releases/v<版本>/*` 全部二进制文件，确认全部成功后再上传 `releases/latest/latest*.json`，防止客户端读到新清单后下载安装包返回 404。
+- **上传顺序**：分三段，前一段全部成功才进入下一段：
+  1. R2 版本目录 `releases/v<版本>/*`（`r2-upload.mjs --only=binaries`）；
+  2. GitHub Release（新建或覆盖上传附件，含 GitHub 用清单；往已有 Release 上传前先用 `git ls-remote` 确认远端 tag 指向本次提交，不一致直接失败）；
+  3. R2 清单 `releases/latest/latest*.json`（`r2-upload.mjs --only=manifests`）。
+
+  R2 清单最后切换，保证客户端读到新清单时两个通道的安装包都已就位，R2 下载失败回退 GitHub 时也不会 404。两段 R2 上传都要给齐二进制和清单，清单在第一次网络请求前就完成本地校验；只传清单时还会确认版本目录里已是本次构建的文件。
+- **版本目录不可变**：二进制上传时附带 `x-amz-meta-sha256`。上传前先 `HEAD`：不存在就上传；已存在且哈希相同就跳过，重跑同一次构建是安全的；哈希不同或没有哈希元数据时直接失败，除非设置 `R2_ALLOW_OVERWRITE=1`（或 `--allow-overwrite`），覆盖后必须清除 Cloudflare 边缘缓存。
+- **清单不回退**：上传清单前先 `GET` R2 上的现有清单，按 SemVer 2.0 比较，本次版本更旧时直接失败，除非设置 `R2_ALLOW_ROLLBACK=1`（或 `--allow-rollback`）。
+- **条件写入**：检查和写入之间用条件头防止并发覆盖：二进制带 `If-None-Match: *`；清单在远端不存在时带 `If-None-Match: *`，存在时带检查时读到的 `If-Match: <ETag>`（刚传过二进制时先重新读一次）。收到 412 时重新读远端，内容与本次相同（例如上次尝试已写入、只是响应超时）就视为成功，否则报冲突。设置了放行开关时不带条件头。
+- **超时与并发**：每次请求单独限时 5 分钟，超时和网络错误、408、429、5xx 一样按指数退避重新签名重试；两个构建 workflow 的 job 限时 60 分钟，同一平台的发布运行用 `concurrency` 排队，不取消正在上传的那次。
 - **对象元数据**：
   - `releases/v<版本>/*` 设为 `Cache-Control: public, max-age=31536000, immutable`；按扩展名设置 `Content-Type`（`.dmg` 为 `application/x-apple-diskimage`，`.app.tar.gz` 为 `application/gzip`，`.exe` 为 `application/vnd.microsoft.portable-executable`，`.zip` 为 `application/zip`）；面向浏览器下载的安装包（`.dmg`、`.exe`、`.zip`）附加 `Content-Disposition: attachment; filename="<文件名>"`。
   - `releases/latest/*.json` 设为 `Content-Type: application/json; charset=utf-8`、`Cache-Control: public, max-age=60, s-maxage=60`。
@@ -55,11 +66,12 @@ releases/
 - 凭证与配置：
   - 仓库 Secrets：`R2_ACCOUNT_ID`、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`（来自单桶 `Object Read & Write` 权限的 R2 API Token）；
   - 仓库 Variables：`R2_BUCKET`（默认 `sticker-manager-releases`）、`R2_PUBLIC_BASE_URL`（默认 `https://dl.wjiajian.dpdns.org`）。
-- 勾选 `release` 发布时，必须先完成 R2 上传再上传 GitHub Releases；缺少 R2 凭证直接失败（与 `TAURI_SIGNING_PRIVATE_KEY` 策略一致），避免只发出半边渠道。未勾选 `release` 时只做本地/Artifact 构建，不访问 R2。
+- 勾选 `release` 发布时按上面的三段顺序上传；缺少 R2 凭证直接失败（与 `TAURI_SIGNING_PRIVATE_KEY` 策略一致），避免只发出半边渠道。未勾选 `release` 时只做本地/Artifact 构建，不访问 R2。
 
 ## 官网直链下载
 
-- `website/src/data/release.ts` 构建时分别读取 R2 的 `latest.json`（macOS）和 `latest-windows.json`（Windows），获取各平台实际已上线的版本号与发布日期；读取失败时退回 GitHub Releases API，再退回 `src-tauri/tauri.conf.json` 的版本号。
+- `website/src/data/release-loader.ts` 构建时分别读取 R2 的 `latest.json`（macOS）和 `latest-windows.json`（Windows），获取各平台实际已上线的版本号与发布日期。请求清单时带上时间戳查询参数，绕过 Cloudflare 60 秒的边缘缓存，发版后立即触发的构建不会写进旧版本；客户端仍走带缓存的地址，R2 读取量不受影响。
+- R2 读取失败时退回 GitHub Releases API：两个平台共用一次 `releases?per_page=10` 请求，跳过草稿和预发布，各自取第一个带本平台安装包的 Release；仍找不到时退回 `src-tauri/tauri.conf.json` 的版本号。
 - 按平台分别记录已上线版本，保证双平台错峰发布期间（例如 macOS 已发新版、Windows 尚未发版）触发官网构建时，两边按钮都指向各自真实存在的安装包，不会出现 404。
 - 官网首页 `DownloadCta.astro` 与安装文档默认提供 R2 直链下载（macOS `.dmg`、Windows 安装版 `.exe` 及便携版 `.zip`），并保留 GitHub Releases 入口作为备用下载与历史版本页；当构建期无法确认 R2 上存在对应平台的版本时，自动退回到 GitHub Releases 页面链接。
 
@@ -73,6 +85,6 @@ releases/
 
 ## 后果
 
-- 已发布的版本目录视为不可变，尽量通过递增补丁号修复问题；若确实需要重传同版本号文件，必须手动清除 Cloudflare 对应 URL 的边缘缓存。
+- 已发布的版本目录视为不可变，上传脚本默认拒绝覆盖内容不同的文件，尽量通过递增补丁号修复问题；若确实需要重传同版本号文件，用 `R2_ALLOW_OVERWRITE=1` 放行，并手动清除 Cloudflare 对应 URL 的边缘缓存。
 - 启用新发版流程前，需先在 Cloudflare 完成建桶、绑定 `dl.wjiajian.dpdns.org`、配置 Cache Rules 与 WAF、配置仓库 Secrets，并将当前最新正式版同步一份到 R2。
 - `docs/packaging.md` 与 `docs/tech-stack.md` 需同步更新发版步骤、环境变量与 Cloudflare 配置说明。
