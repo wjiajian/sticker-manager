@@ -1,5 +1,6 @@
-//! 检查更新：读 GitHub Releases 上最新版本附带的 latest.json，用户确认后下载更新包、
-//! 校验签名、替换应用并重启。签名用的是 Tauri 更新密钥，与 Apple 签名无关。
+//! 检查更新：先读 Cloudflare R2 上的更新清单，读不到时退回 GitHub Releases 上最新版本附带的
+//! 清单（端点顺序见 tauri.conf.json，两套清单各自指向本通道的更新包，见 ADR 0007）。
+//! 用户确认后下载更新包、校验签名、替换应用并重启。签名用的是 Tauri 更新密钥，与 Apple 签名无关。
 use serde::Serialize;
 use std::sync::{
     Mutex,
@@ -16,7 +17,8 @@ const FIRST_CHECK_DELAY: Duration = Duration::from_secs(10);
 /// 自动检查的间隔按墙上时间算；线程每小时醒一次，电脑睡眠醒来后也能及时补查。
 const CHECK_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 const TICK: Duration = Duration::from_secs(60 * 60);
-const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// 每个更新端点单独计时；主端点异常时尽快切到 GitHub 兜底端点。
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 /// reqwest 的超时管整个请求，下载更新包要留足时间。
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 

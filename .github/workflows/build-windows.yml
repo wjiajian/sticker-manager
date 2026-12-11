@@ -41,9 +41,21 @@ jobs:
           if ($version -ne $tauri -or $version -ne $cargo) { throw '版本号不一致' }
           "value=$version" >> $env:GITHUB_OUTPUT
 
+      # 发版先传 R2 再传 GitHub Releases（ADR 0007）。缺 R2 凭证时在打包前就失败，避免只发出半边渠道。
+      - if: inputs.release
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          $missing = @('R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY') | Where-Object { -not [Environment]::GetEnvironmentVariable($_) }
+          if ($missing) { throw "发布需要仓库 Secret $($missing -join ' ')（Cloudflare R2 凭证），见 docs/packaging.md" }
+
+      # ball-window 和 panel-shortcut 是要先构建 Debug 程序的真实窗口测试（见 docs/testing.md），不在这里跑。
       - if: inputs.validate
         run: |
-          node --test .github/scripts/windows-updater-manifest.test.mjs .github/scripts/changelog-notes.test.mjs
+          $tests = @(Get-ChildItem .github/scripts/*.test.mjs | Where-Object Name -notin 'ball-window.test.mjs', 'panel-shortcut.test.mjs' | ForEach-Object FullName)
+          node --test @tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup component add rustfmt clippy
           cargo fmt --all --check
@@ -87,11 +99,15 @@ jobs:
           '便携版需要 WebView2 Runtime。解压到可写目录后运行。升级前从菜单退出，替换 EXE，保留 portable.flag、data 和 webview。' | Set-Content -LiteralPath "$portable/使用说明.txt" -Encoding utf8
           Compress-Archive -Path $portable -DestinationPath "$output/sticker-manager_$($env:VERSION)_windows-x64-portable.zip"
 
+      # release/ 里的 latest-windows.json 给 GitHub Releases，r2/ 里的给 R2（只有下载地址不同）。
       - if: steps.build.outputs.updater == 'true'
         env:
           VERSION: ${{ steps.version.outputs.value }}
           BASE_URL: https://github.com/${{ github.repository }}/releases/download/v${{ steps.version.outputs.value }}
-        run: node .github/scripts/windows-updater-manifest.mjs
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL || 'https://dl.wjiajian.dpdns.org' }}
+        run: |
+          $env:R2_BASE_URL = "$($env:R2_PUBLIC_BASE_URL.TrimEnd('/'))/releases/v$($env:VERSION)"
+          node .github/scripts/windows-updater-manifest.mjs
 
       - uses: actions/upload-artifact@v4
         with:
@@ -99,6 +115,21 @@ jobs:
           path: target/release/bundle/release/*
           if-no-files-found: error
           retention-days: 14
+
+      # 先传 R2：版本目录里的安装包和便携版全部成功后才传 releases/latest/latest-windows.json。
+      # release/ 里的 latest-windows.json 指向 GitHub，不传到 R2。这一步失败时整个 job 停止，不会再发 GitHub Release。
+      - if: inputs.release
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ vars.R2_BUCKET || 'sticker-manager-releases' }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL || 'https://dl.wjiajian.dpdns.org' }}
+        run: |
+          $files = @(Get-ChildItem 'target/release/bundle/release/*' | Where-Object Name -ne 'latest-windows.json' | ForEach-Object FullName)
+          node .github/scripts/r2-upload.mjs @files target/release/bundle/r2/latest-windows.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - if: inputs.release
         env:

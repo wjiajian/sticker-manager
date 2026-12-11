@@ -36,6 +36,8 @@ jobs:
       - run: pnpm --dir website build
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          # 官网构建时读 R2 上的更新清单，下载按钮直链到对应版本的安装包（ADR 0007）。
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL || 'https://dl.wjiajian.dpdns.org' }}
 
       - uses: actions/upload-pages-artifact@v3
         with:

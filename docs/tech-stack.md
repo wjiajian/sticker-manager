@@ -19,7 +19,7 @@
 | 拖出发送 | `tauri-plugin-drag` |
 | 全局快捷键 | `tauri-plugin-global-shortcut` |
 | 开机自启 | `tauri-plugin-autostart` |
-| 自动更新 | `tauri-plugin-updater`，读 GitHub Releases 最新版本附带的更新清单（macOS `latest.json`，Windows `latest-windows.json`）；只在 Rust 端调用，前端不开放插件命令（发布流程见 [packaging.md](packaging.md)） |
+| 自动更新 | `tauri-plugin-updater`，先读 Cloudflare R2 上的更新清单，失败时退回 GitHub Releases 最新版本附带的清单（macOS `latest.json`，Windows `latest-windows.json`；两套清单各自指向本通道的更新包，见 [ADR 0007](adr/0007-r2-release-distribution.md)）；只在 Rust 端调用，前端不开放插件命令（发布流程见 [packaging.md](packaging.md)） |
 | 包管理 | pnpm；Rust workspace（`crates/core`、`src-tauri`），edition 2024 |
 
 ## 代码结构
