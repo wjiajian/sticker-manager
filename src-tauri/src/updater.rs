@@ -1,13 +1,15 @@
 //! 检查更新：先读 Cloudflare R2 上的更新清单，读不到时退回 GitHub Releases 上最新版本附带的
 //! 清单（端点顺序见 tauri.conf.json，两套清单各自指向本通道的更新包，见 ADR 0007）。
-//! 用户确认后下载更新包、校验签名、替换应用并重启。签名用的是 Tauri 更新密钥，与 Apple 签名无关。
+//! 用户确认后下载更新包、校验签名、替换应用并重启。清单读到了但更新包下载失败（网络错误或错误状态码）时，
+//! 改从下载地址以外的端点重新读清单，确认是同一个版本后从那里下载；签名不符等校验错误不换通道。
+//! 签名用的是 Tauri 更新密钥，与 Apple 签名无关。
 use serde::Serialize;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Url};
 use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 
 use crate::settings::{self, Settings, SettingsState};
@@ -163,19 +165,72 @@ fn modify(app: &AppHandle, change: impl FnOnce(&mut UpdateStatus)) {
     changed(app);
 }
 
+/// 开发构建里 STICKER_UPDATE_ENDPOINT 指定的端点；没设置时为 None。
+#[cfg(debug_assertions)]
+fn endpoint_override() -> Result<Option<Url>, String> {
+    match std::env::var(ENDPOINT_OVERRIDE) {
+        Ok(url) if !url.is_empty() => url
+            .parse()
+            .map(Some)
+            .map_err(|e| format!("{ENDPOINT_OVERRIDE} 不是有效地址：{e}")),
+        _ => Ok(None),
+    }
+}
+
 fn updater(app: &AppHandle) -> Result<Updater, String> {
     let builder = app.updater_builder().timeout(CHECK_TIMEOUT);
     #[cfg(debug_assertions)]
-    let builder = match std::env::var(ENDPOINT_OVERRIDE) {
-        Ok(url) if !url.is_empty() => {
-            let url = url
-                .parse()
-                .map_err(|e| format!("{ENDPOINT_OVERRIDE} 不是有效地址：{e}"))?;
-            builder.endpoints(vec![url]).map_err(describe)?
-        }
-        _ => builder,
+    let builder = match endpoint_override()? {
+        Some(url) => builder.endpoints(vec![url]).map_err(describe)?,
+        None => builder,
     };
     builder.build().map_err(describe)
+}
+
+/// 检查更新用的端点，顺序与 tauri.conf.json（或开发构建的覆盖地址）一致。
+fn configured_endpoints(app: &AppHandle) -> Result<Vec<Url>, String> {
+    #[cfg(debug_assertions)]
+    if let Some(url) = endpoint_override()? {
+        return Ok(vec![url]);
+    }
+    let config = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .cloned()
+        .ok_or("没有更新配置")?;
+    let config: tauri_plugin_updater::Config =
+        serde_json::from_value(config).map_err(|e| format!("更新配置无效：{e}"))?;
+    Ok(config.endpoints)
+}
+
+/// 只有连接、超时、错误状态码这类传输问题才值得换一个通道再下载；
+/// 签名、版本号等校验失败说明包本身不对，换通道也不能放行。
+fn download_failure_is_transport(error: &tauri_plugin_updater::Error) -> bool {
+    use tauri_plugin_updater::Error;
+    matches!(error, Error::Reqwest(_) | Error::Network(_))
+}
+
+/// 下载失败后可以改试的端点：与失败的下载地址不同源的那些，保持配置里的顺序。
+/// R2 清单的更新包在 R2，GitHub 清单的在 GitHub，所以 R2 下载失败时只剩 GitHub 端点。
+fn fallback_endpoints(endpoints: &[Url], failed_download: &Url) -> Vec<Url> {
+    let origin = failed_download.origin();
+    endpoints
+        .iter()
+        .filter(|endpoint| endpoint.origin() != origin)
+        .cloned()
+        .collect()
+}
+
+/// 兜底端点给出的必须是同一个版本且指向不同的下载地址：用户确认安装的是这个版本，不能悄悄换成别的，也没必要重复下载刚失败的同一地址。
+fn usable_fallback(
+    fallback_version: &str,
+    fallback_url: &Url,
+    expected_version: &str,
+    failed_url: &Url,
+) -> bool {
+    fallback_version == expected_version && fallback_url != failed_url
 }
 
 /// 正在检查、下载或安装时直接返回，不重复发起。
@@ -245,20 +300,17 @@ async fn install(app: &AppHandle) -> Result<(), String> {
     result
 }
 
-async fn download_and_install(app: &AppHandle, mut update: Update) -> Result<(), String> {
-    // 开发构建不在 .app 里，插件会把 target/debug 当成应用目录替换掉，所以只下载和校验。
-    #[cfg(all(target_os = "macos", not(debug_assertions)))]
-    if !crate::autostart::running_from_installed_bundle()? {
-        return Err("请先把表情管理器拖进“应用程序”文件夹，从那里打开后再安装更新".into());
-    }
-    update.timeout = Some(DOWNLOAD_TIMEOUT);
+/// 下载并校验更新包，大约每 1% 通知一次界面，不为每个网络分块发事件。
+async fn download(
+    app: &AppHandle,
+    update: &Update,
+) -> Result<Vec<u8>, tauri_plugin_updater::Error> {
     let mut downloaded = 0u64;
     let mut reported = 0u64;
-    let bytes = update
+    update
         .download(
             |chunk, total| {
                 downloaded += chunk as u64;
-                // 大约每 1% 通知一次界面，不为每个网络分块发事件。
                 let step = total.map_or(256 * 1024, |total| (total / 100).max(64 * 1024));
                 if downloaded - reported >= step || total == Some(downloaded) {
                     reported = downloaded;
@@ -271,7 +323,87 @@ async fn download_and_install(app: &AppHandle, mut update: Update) -> Result<(),
             || {},
         )
         .await
-        .map_err(describe)?;
+}
+
+/// 从下载地址以外的端点重新检查，拿到同一个版本的更新时返回它；拿不到时返回 None，沿用原来的错误。
+async fn fallback_update(app: &AppHandle, update: &Update) -> Option<Update> {
+    let endpoints = match configured_endpoints(app) {
+        Ok(endpoints) => fallback_endpoints(&endpoints, &update.download_url),
+        Err(error) => {
+            eprintln!("读取更新端点失败：{error}");
+            return None;
+        }
+    };
+    if endpoints.is_empty() {
+        return None;
+    }
+    let updater = app
+        .updater_builder()
+        .timeout(CHECK_TIMEOUT)
+        .endpoints(endpoints)
+        .and_then(|builder| builder.build());
+    match updater {
+        Ok(updater) => match updater.check().await {
+            Ok(Some(fallback))
+                if usable_fallback(
+                    &fallback.version,
+                    &fallback.download_url,
+                    &update.version,
+                    &update.download_url,
+                ) =>
+            {
+                Some(fallback)
+            }
+            Ok(Some(fallback)) if fallback.version != update.version => {
+                eprintln!(
+                    "兜底端点给出的是 {}，不是要安装的 {}，不改用",
+                    fallback.version, update.version
+                );
+                None
+            }
+            Ok(Some(_)) | Ok(None) => None,
+            Err(error) => {
+                eprintln!("从兜底端点检查更新失败：{}", describe(error));
+                None
+            }
+        },
+        Err(error) => {
+            eprintln!("无法创建兜底更新检查：{}", describe(error));
+            None
+        }
+    }
+}
+
+async fn download_and_install(app: &AppHandle, mut update: Update) -> Result<(), String> {
+    // 开发构建不在 .app 里，插件会把 target/debug 当成应用目录替换掉，所以只下载和校验。
+    #[cfg(all(target_os = "macos", not(debug_assertions)))]
+    if !crate::autostart::running_from_installed_bundle()? {
+        return Err("请先把表情管理器拖进“应用程序”文件夹，从那里打开后再安装更新".into());
+    }
+    update.timeout = Some(DOWNLOAD_TIMEOUT);
+    let bytes = match download(app, &update).await {
+        Ok(bytes) => bytes,
+        Err(error) if download_failure_is_transport(&error) => {
+            let Some(mut fallback) = fallback_update(app, &update).await else {
+                return Err(describe(error));
+            };
+            eprintln!(
+                "从 {} 下载更新包失败（{}），改从 {} 下载",
+                update.download_url,
+                describe(error),
+                fallback.download_url
+            );
+            fallback.timeout = Some(DOWNLOAD_TIMEOUT);
+            *app.state::<UpdateState>().update.lock().unwrap() = Some(fallback.clone());
+            modify(app, |status| {
+                status.downloaded = 0;
+                status.total = None;
+            });
+            update = fallback;
+            download(app, &update).await.map_err(describe)?
+        }
+        Err(error) => return Err(describe(error)),
+    };
     if cfg!(debug_assertions) {
         return Err("开发版本不安装更新（下载和签名校验已通过）".into());
     }
@@ -425,5 +557,97 @@ mod tests {
         let settings: Settings = serde_json::from_str(r#"{"version":1}"#).unwrap();
         assert!(settings.auto_check_updates);
         assert_eq!(settings.ignored_update, None);
+    }
+
+    fn urls(list: &[&str]) -> Vec<Url> {
+        list.iter().map(|url| url.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn only_transport_failures_switch_download_channel() {
+        use tauri_plugin_updater::Error;
+        assert!(download_failure_is_transport(&Error::Network(
+            "Download request failed with status: 503".into()
+        )));
+        assert!(!download_failure_is_transport(&Error::MissingSignedVersion));
+        assert!(!download_failure_is_transport(
+            &Error::SignedVersionMismatch {
+                signed: "0.1.0".into(),
+                announced: "0.2.0".into(),
+            }
+        ));
+        assert!(!download_failure_is_transport(&Error::SignatureUtf8(
+            "x".into()
+        )));
+        assert!(!download_failure_is_transport(&Error::Io(
+            std::io::Error::other("disk")
+        )));
+        assert!(!download_failure_is_transport(&Error::ReleaseNotFound));
+    }
+
+    #[test]
+    fn fallback_skips_endpoints_on_the_failed_download_origin() {
+        let endpoints = urls(&[
+            "https://dl.example.com/releases/latest/latest.json",
+            "https://github.com/o/r/releases/latest/download/latest.json",
+        ]);
+        let r2 = "https://dl.example.com/releases/v1.2.3/a.app.tar.gz"
+            .parse()
+            .unwrap();
+        assert_eq!(fallback_endpoints(&endpoints, &r2), endpoints[1..].to_vec());
+        let github = "https://github.com/o/r/releases/download/v1.2.3/a.app.tar.gz"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            fallback_endpoints(&endpoints, &github),
+            endpoints[..1].to_vec()
+        );
+        let elsewhere = "https://cdn.example.net/a.app.tar.gz".parse().unwrap();
+        assert_eq!(fallback_endpoints(&endpoints, &elsewhere), endpoints);
+        // 只有一个端点（例如开发构建的覆盖地址）且与下载地址同源时，没有可换的通道。
+        let single = urls(&["https://dl.example.com/releases/latest/latest.json"]);
+        assert!(fallback_endpoints(&single, &r2).is_empty());
+        // 不同端口也算不同源。
+        let port = "https://dl.example.com:8443/a.app.tar.gz".parse().unwrap();
+        assert_eq!(fallback_endpoints(&single, &port), single);
+    }
+
+    #[test]
+    fn shipped_configs_fall_back_from_r2_to_github() {
+        for config in [
+            include_str!("../tauri.conf.json"),
+            include_str!("../tauri.windows.conf.json"),
+        ] {
+            let config: serde_json::Value = serde_json::from_str(config).unwrap();
+            // 平台配置只覆盖 endpoints，补上公钥再解析。
+            let mut updater = config["plugins"]["updater"].clone();
+            if updater.get("pubkey").is_none() {
+                updater["pubkey"] = "key".into();
+            }
+            let config: tauri_plugin_updater::Config = serde_json::from_value(updater).unwrap();
+            let [r2, github] = config.endpoints.as_slice() else {
+                panic!("应该正好有两个更新端点：{:?}", config.endpoints);
+            };
+            let r2_download = r2.join("../v9.9.9/x.app.tar.gz").unwrap();
+            assert_eq!(
+                fallback_endpoints(&config.endpoints, &r2_download),
+                vec![github.clone()]
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_must_announce_the_same_version_and_a_different_url() {
+        let r2: Url = "https://dl.example.com/releases/v1.2.3/a.app.tar.gz"
+            .parse()
+            .unwrap();
+        let gh: Url = "https://github.com/o/r/releases/download/v1.2.3/a.app.tar.gz"
+            .parse()
+            .unwrap();
+        assert!(usable_fallback("1.2.3", &gh, "1.2.3", &r2));
+        assert!(!usable_fallback("1.2.3", &r2, "1.2.3", &r2));
+        assert!(!usable_fallback("1.2.4", &gh, "1.2.3", &r2));
+        assert!(!usable_fallback("1.2.2", &gh, "1.2.3", &r2));
+        assert!(!usable_fallback("1.2.3-beta.1", &gh, "1.2.3", &r2));
     }
 }

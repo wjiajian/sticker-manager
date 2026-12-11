@@ -8,9 +8,16 @@ on:
         type: boolean
         default: false
 
+# 同一平台的两次发布不能同时上传（R2 清单与 GitHub Release 附件会互相覆盖）：发布排队等前一次跑完，
+# 不取消正在上传的那次；不发布的构建各自独立。
+concurrency:
+  group: build-macos-${{ inputs.release && 'release' || github.run_id }}
+  cancel-in-progress: false
+
 jobs:
   build-macos:
     runs-on: macos-latest
+    timeout-minutes: 60
     permissions:
       actions: write
       contents: write
@@ -47,7 +54,7 @@ jobs:
           fi
           echo "value=$version" >> "$GITHUB_OUTPUT"
 
-      # 发版先传 R2 再传 GitHub Releases（ADR 0007）。缺 R2 凭证时在打包前就失败，避免只发出半边渠道。
+      # 发版分三段（ADR 0007）：R2 版本目录 → GitHub Release → R2 清单。缺 R2 凭证时在打包前就失败，避免只发出半边渠道。
       - if: inputs.release
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -65,15 +72,26 @@ jobs:
 
       # 有更新签名私钥时同时生成更新包（.app.tar.gz 及签名）；发布到 Release 必须有私钥，
       # 否则新 Release 没有 latest.json，已安装的应用检查更新会失败。
+      # 更新端点按 R2_PUBLIC_BASE_URL 生成（R2 在前、GitHub 在后），与清单和官网用同一个地址。
       # CI=true 跳过 DMG 的访达窗口美化
       - id: build
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           RELEASE: ${{ inputs.release }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL || 'https://dl.wjiajian.dpdns.org' }}
         run: |
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-            CI=true pnpm --dir frontend tauri build --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":true}}'
+            config=$(node -e '
+              const base = process.env.R2_PUBLIC_BASE_URL.replace(/\/+$/, "");
+              const github = `https://github.com/${process.env.GITHUB_REPOSITORY}/releases/latest/download`;
+              console.log(JSON.stringify({
+                bundle: { createUpdaterArtifacts: true },
+                plugins: { updater: { endpoints: [`${base}/releases/latest/latest.json`, `${github}/latest.json`] } },
+              }));
+            ')
+            echo "更新端点配置：$config"
+            CI=true pnpm --dir frontend tauri build --bundles app,dmg --config "$config"
             echo "updater=true" >> "$GITHUB_OUTPUT"
           elif [ "$RELEASE" = "true" ]; then
             echo "::error::发布到 Release 需要仓库 Secret TAURI_SIGNING_PRIVATE_KEY（更新签名私钥），见 docs/packaging.md"
@@ -117,8 +135,8 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # 先传 R2：版本目录里的 DMG 和更新包全部成功后才传 releases/latest/latest.json。
-      # 这一步失败时整个 job 停止，不会再发 GitHub Release。
+      # 第一段：只传 R2 版本目录（DMG 和更新包）。清单这时也在本地校验，格式不对就在动 R2 之前失败；
+      # 版本目录不可变，已有内容不同的同名文件时报错，内容相同时跳过（见 docs/packaging.md）。
       - if: inputs.release
         env:
           VERSION: ${{ steps.version.outputs.value }}
@@ -128,12 +146,13 @@ jobs:
           R2_BUCKET: ${{ vars.R2_BUCKET || 'sticker-manager-releases' }}
           R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL || 'https://dl.wjiajian.dpdns.org' }}
         run: |
-          node .github/scripts/r2-upload.mjs \
+          node .github/scripts/r2-upload.mjs --only=binaries \
             target/release/bundle/release/*.dmg \
             target/release/bundle/updater/*.app.tar.gz \
             target/release/bundle/r2/latest.json
 
-      # 新建 Release 时用 CHANGELOG 对应小节作说明；Release 已存在时只覆盖上传 DMG、更新包和 latest.json，不改说明
+      # 第二段：GitHub Release。新建时用 CHANGELOG 对应小节作说明；已存在时只覆盖上传 DMG、更新包和 latest.json，不改说明。
+      # 另一个平台可能刚好同时建了同一个 tag，create 失败时改为上传附件。
       - if: inputs.release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -142,9 +161,26 @@ jobs:
           files=(target/release/bundle/release/*.dmg target/release/bundle/updater/*)
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${files[@]}" --clobber
-          else
-            gh release create "$TAG" "${files[@]}" --target "$GITHUB_SHA" --title "$TAG" --notes-file target/release/bundle/release-notes.md
+          elif ! gh release create "$TAG" "${files[@]}" --target "$GITHUB_SHA" --title "$TAG" --notes-file target/release/bundle/release-notes.md; then
+            echo "::warning::创建 Release $TAG 失败，可能另一个平台刚创建，改为上传附件"
+            gh release upload "$TAG" "${files[@]}" --clobber
           fi
+
+      # 第三段：R2 版本目录和 GitHub Release 都成功后，才切换 R2 上的 releases/latest/latest.json。
+      # 脚本会确认版本目录里是本次构建的文件，并拒绝把清单回退到更旧的版本。
+      - if: inputs.release
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ vars.R2_BUCKET || 'sticker-manager-releases' }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL || 'https://dl.wjiajian.dpdns.org' }}
+        run: |
+          node .github/scripts/r2-upload.mjs --only=manifests \
+            target/release/bundle/release/*.dmg \
+            target/release/bundle/updater/*.app.tar.gz \
+            target/release/bundle/r2/latest.json
 
       # GITHUB_TOKEN 发布 Release 不会触发别的 workflow，只有 workflow_dispatch 例外。
       # 等 macOS 和 Windows 的更新清单都已在 Release 上时再触发官网重部署，避免双平台发版重复构建两次官网。

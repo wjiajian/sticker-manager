@@ -12,9 +12,16 @@ on:
         type: boolean
         default: false
 
+# 同一平台的两次发布不能同时上传（R2 清单与 GitHub Release 附件会互相覆盖）：发布排队等前一次跑完，
+# 不取消正在上传的那次；不发布的构建各自独立。
+concurrency:
+  group: build-windows-${{ inputs.release && 'release' || github.run_id }}
+  cancel-in-progress: false
+
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 60
     permissions:
       actions: write
       contents: write
@@ -41,7 +48,7 @@ jobs:
           if ($version -ne $tauri -or $version -ne $cargo) { throw '版本号不一致' }
           "value=$version" >> $env:GITHUB_OUTPUT
 
-      # 发版先传 R2 再传 GitHub Releases（ADR 0007）。缺 R2 凭证时在打包前就失败，避免只发出半边渠道。
+      # 发版分三段（ADR 0007）：R2 版本目录 → GitHub Release → R2 清单。缺 R2 凭证时在打包前就失败，避免只发出半边渠道。
       - if: inputs.release
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -65,14 +72,29 @@ jobs:
           cargo test --workspace --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # 更新端点按 R2_PUBLIC_BASE_URL 生成（R2 在前、GitHub 在后），与清单和官网用同一个地址。
       - id: build
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           RELEASE: ${{ inputs.release }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL || 'https://dl.wjiajian.dpdns.org' }}
         run: |
           if ($env:TAURI_SIGNING_PRIVATE_KEY) {
-            '{"bundle":{"createUpdaterArtifacts":true}}' | Set-Content -LiteralPath updater-build.json -Encoding utf8
+            $base = $env:R2_PUBLIC_BASE_URL.TrimEnd('/')
+            $config = @{
+              bundle = @{ createUpdaterArtifacts = $true }
+              plugins = @{
+                updater = @{
+                  endpoints = @(
+                    "$base/releases/latest/latest-windows.json",
+                    "https://github.com/$($env:GITHUB_REPOSITORY)/releases/latest/download/latest-windows.json"
+                  )
+                }
+              }
+            } | ConvertTo-Json -Depth 5 -Compress
+            Write-Host "更新端点配置：$config"
+            $config | Set-Content -LiteralPath updater-build.json -Encoding utf8
             pnpm --dir frontend tauri build --bundles nsis --config updater-build.json
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             'updater=true' >> $env:GITHUB_OUTPUT
@@ -116,8 +138,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      # 先传 R2：版本目录里的安装包和便携版全部成功后才传 releases/latest/latest-windows.json。
-      # release/ 里的 latest-windows.json 指向 GitHub，不传到 R2。这一步失败时整个 job 停止，不会再发 GitHub Release。
+      # 第一段：只传 R2 版本目录（安装包和便携版）。清单这时也在本地校验，格式不对就在动 R2 之前失败；
+      # 版本目录不可变，已有内容不同的同名文件时报错，内容相同时跳过（见 docs/packaging.md）。
+      # release/ 里的 latest-windows.json 指向 GitHub，不传到 R2。
       - if: inputs.release
         env:
           VERSION: ${{ steps.version.outputs.value }}
@@ -128,9 +151,10 @@ jobs:
           R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL || 'https://dl.wjiajian.dpdns.org' }}
         run: |
           $files = @(Get-ChildItem 'target/release/bundle/release/*' | Where-Object Name -ne 'latest-windows.json' | ForEach-Object FullName)
-          node .github/scripts/r2-upload.mjs @files target/release/bundle/r2/latest-windows.json
+          node .github/scripts/r2-upload.mjs --only=binaries @files target/release/bundle/r2/latest-windows.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # 第二段：GitHub Release。另一个平台可能刚好同时建了同一个 tag，create 失败时改为上传附件。
       - if: inputs.release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -142,7 +166,26 @@ jobs:
             gh release upload $env:TAG @files --clobber
           } else {
             gh release create $env:TAG @files --target $env:GITHUB_SHA --title $env:TAG --notes-file target/release/bundle/release-notes.md
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::warning::创建 Release $($env:TAG) 失败，可能另一个平台刚创建，改为上传附件"
+              gh release upload $env:TAG @files --clobber
+            }
           }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # 第三段：R2 版本目录和 GitHub Release 都成功后，才切换 R2 上的 releases/latest/latest-windows.json。
+      # 脚本会确认版本目录里是本次构建的文件，并拒绝把清单回退到更旧的版本。
+      - if: inputs.release
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ vars.R2_BUCKET || 'sticker-manager-releases' }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL || 'https://dl.wjiajian.dpdns.org' }}
+        run: |
+          $files = @(Get-ChildItem 'target/release/bundle/release/*' | Where-Object Name -ne 'latest-windows.json' | ForEach-Object FullName)
+          node .github/scripts/r2-upload.mjs --only=manifests @files target/release/bundle/r2/latest-windows.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # GITHUB_TOKEN 发布 Release 不会触发别的 workflow，只有 workflow_dispatch 例外。
