@@ -3,11 +3,11 @@ title: 安装
 description: 在 macOS 和 Windows 上下载并安装表情管理器，第一次打开时怎样放行。
 ---
 
-表情管理器支持 macOS 14 及以上的 Apple 芯片电脑，以及 Windows x64。所有安装包都在 [GitHub 发布页](https://github.com/wjiajian/sticker-manager/releases/latest)，免费下载，不用注册账号。
+表情管理器支持 macOS 14 及以上的 Apple 芯片电脑，以及 Windows x64。免费下载，不用注册账号。[首页](../)的下载按钮会直接下载对应系统的最新安装包；[GitHub 发布页](https://github.com/wjiajian/sticker-manager/releases/latest)上也有全部安装包，可以作为备用下载，往期版本也在那里。
 
 ## macOS
 
-1. 打开[发布页](https://github.com/wjiajian/sticker-manager/releases/latest)，下载 `sticker-manager_<版本>_aarch64.dmg`。目前只发布 Apple 芯片版本，Intel Mac 暂时不能用。
+1. 在首页点「下载 macOS 版」，或者在[发布页](https://github.com/wjiajian/sticker-manager/releases/latest)下载 `sticker-manager_<版本>_aarch64.dmg`。目前只发布 Apple 芯片版本，Intel Mac 暂时不能用。
 2. 双击打开 DMG，把「表情管理器」拖进「应用程序」文件夹。
 3. 按下一节的步骤放行，然后打开。
 
@@ -26,7 +26,7 @@ description: 在 macOS 和 Windows 上下载并安装表情管理器，第一次
 
 ## Windows
 
-发布页上有两种 Windows 版本，选一种下载。
+Windows 版有两种，选一种下载。首页的「下载 Windows 版」是安装版，便携版的链接在按钮下方；发布页上两种都有。
 
 ### 安装版
 

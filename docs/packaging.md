@@ -29,7 +29,7 @@ CI=true pnpm --dir frontend tauri build --bundles app,dmg
 两个 workflow 都先安装依赖、做类型检查、核对版本号，再打包。Windows 的可以勾选 `validate`，额外运行 Rust 格式检查、Clippy 和测试。`release`（“发布到 Release”）决定发不发版：
 
 - **不勾选**：只构建，产物在运行详情页的 Artifacts 里下载，保留 14 天。
-- **勾选**：以 `v<版本号>` 为 tag 创建 Release，tag 指向所选分支的最新提交，说明取 CHANGELOG 里该版本的小节。Release 已存在时只覆盖上传附件，不改说明；旧名字的附件要手动删除。两个平台的更新清单都上传齐全后会触发一次「部署官网」，让官网首屏显示新版本。
+- **勾选**：先把安装包、更新包和 R2 用更新清单上传到 Cloudflare R2（见下文 [R2 分发](#r2-分发)），全部成功后再以 `v<版本号>` 为 tag 创建 Release，tag 指向所选分支的最新提交，说明取 CHANGELOG 里该版本的小节。缺少 R2 凭证时在打包前直接失败，R2 上传失败时也不会再发 Release，避免只发出半边渠道。Release 已存在时只覆盖上传附件，不改说明；旧名字的附件要手动删除。两个平台的更新清单都上传齐全后会触发一次「部署官网」，让官网首屏显示新版本并直链到新安装包。
 
 | | macOS | Windows |
 |---|---|---|
@@ -38,20 +38,107 @@ CI=true pnpm --dir frontend tauri build --bundles app,dmg
 | 更新清单 | `latest.json` | `latest-windows.json` |
 | 其他 | | `sticker-manager_<版本>_windows-x64-portable.zip`（便携版） |
 
-附件都用 ASCII 文件名，因为 GitHub 会去掉附件名里的中文。两个平台的更新清单互不覆盖。
+附件都用 ASCII 文件名，因为 GitHub 会去掉附件名里的中文。两个平台的更新清单互不覆盖。同一批文件也上传到 R2，对象布局见 [R2 分发](#r2-分发)。
 
 ## 检查更新与签名密钥
 
-应用检查的是标为 Latest 的 Release 上的更新清单：macOS 读 `https://github.com/wjiajian/sticker-manager/releases/latest/download/latest.json`，Windows 读同一位置的 `latest-windows.json`。
+应用按顺序尝试两个更新端点（`plugins.updater.endpoints`），第一个连不上、超时（每个端点 15 秒）或返回错误状态码时换下一个：
+
+| | 主端点（R2） | 兜底端点（GitHub Releases） |
+|---|---|---|
+| macOS | `https://dl.wjiajian.dpdns.org/releases/latest/latest.json` | `https://github.com/wjiajian/sticker-manager/releases/latest/download/latest.json` |
+| Windows | `https://dl.wjiajian.dpdns.org/releases/latest/latest-windows.json` | `https://github.com/wjiajian/sticker-manager/releases/latest/download/latest-windows.json` |
+
+两套清单共用同一份签名和更新说明，只是下载地址各自指向本通道：R2 清单里的更新包在 R2，GitHub 清单里的在 GitHub，R2 整体不可用时从清单到更新包都走 GitHub。0.3.3 及更早的版本只认 GitHub 端点，靠 GitHub 双写升级到新版本后自动改用 R2。
 
 更新包用 Tauri 的更新签名密钥签名（minisign，与 Apple 签名和 Windows 代码签名都无关），公钥写在 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`，应用只安装签名对得上的更新包。打包时 Tauri 会把版本号写进签名，配置里开了 `requireSignedVersion`，清单声称的版本必须与签名里的一致，旧版本的更新包不能冒充新版本来降级。
 
 - 私钥在作者本机 `~/.tauri/sticker-manager.key`，没有密码，不进仓库。**务必另外备份**：私钥丢了，已安装的应用就再也收不到更新，只能换公钥后让用户手动重装一次。
 - 仓库 Settings › Secrets and variables › Actions 里需要 Secret `TAURI_SIGNING_PRIVATE_KEY`，内容是私钥文件的全文；私钥设了密码时再加 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。也可以用命令行：`gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/sticker-manager.key`。
-- 有这个 Secret 时，workflow 用 `--config '{"bundle":{"createUpdaterArtifacts":true}}'` 额外生成更新包，再由 `.github/scripts/` 里的脚本改成固定文件名并生成更新清单。没有 Secret 时只能构建，勾选发布会直接失败，避免发出没有更新清单的 Release、让已安装的应用检查更新报错。
+- 有这个 Secret 时，workflow 用 `--config '{"bundle":{"createUpdaterArtifacts":true}}'` 额外生成更新包，再由 `.github/scripts/` 里的脚本改成固定文件名，并同时生成 GitHub 用和 R2 用两套更新清单（R2 用的放在 `target/release/bundle/r2/`）。没有 Secret 时只能构建，勾选发布会直接失败，避免发出没有更新清单的 Release、让已安装的应用检查更新报错。
 - 本地要生成同样的更新包时，在打包命令前加 `TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/sticker-manager.key)" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=""`，并加上述 `--config` 和 `--bundles app`。
 - 开发构建不自动检查更新。设置 `STICKER_UPDATE_ENDPOINT` 为一个更新清单地址（可以是本机 http）时，改从那里检查并打开自动检查；开发构建只下载和校验签名，不安装。
 - Windows 便携版不走应用内更新，检查更新入口只提示手动升级。
+
+## R2 分发
+
+GitHub Releases 在中国大陆下载慢且不稳定，所以安装包和应用内更新以 Cloudflare R2 为主通道，GitHub Releases 双写兜底，决策见 [ADR 0007](adr/0007-r2-release-distribution.md)。
+
+### 对象布局
+
+存储桶 `sticker-manager-releases` 绑定自定义域名 `https://dl.wjiajian.dpdns.org`：
+
+```text
+releases/
+  latest/
+    latest.json                                     # macOS 更新清单，下载地址指向 R2
+    latest-windows.json                             # Windows 更新清单，下载地址指向 R2
+  v<版本>/
+    sticker-manager_<版本>_aarch64.dmg
+    sticker-manager_<版本>_aarch64.app.tar.gz
+    sticker-manager_<版本>_x64-setup.exe
+    sticker-manager_<版本>_windows-x64-portable.zip
+```
+
+上传由 [`.github/scripts/r2-upload.mjs`](../.github/scripts/r2-upload.mjs) 完成：零依赖的 S3 SigV4 `PUT`，带 `x-amz-content-sha256` 校验和重试。它先上传 `releases/v<版本>/` 下的全部文件，都成功后才上传 `releases/latest/` 下的清单，任何一个安装包失败都不会动清单；上传前还会核对清单的版本号，以及下载地址是否指向本次上传到 R2 的文件，防止误传 GitHub 用清单。对象元数据：
+
+| 对象 | Content-Type | Cache-Control | Content-Disposition |
+|---|---|---|---|
+| `.dmg` | `application/x-apple-diskimage` | `public, max-age=31536000, immutable` | `attachment; filename="<文件名>"` |
+| `.app.tar.gz` | `application/gzip` | 同上 | 无 |
+| `.exe` | `application/vnd.microsoft.portable-executable` | 同上 | `attachment; filename="<文件名>"` |
+| `.zip` | `application/zip` | 同上 | `attachment; filename="<文件名>"` |
+| `latest*.json` | `application/json; charset=utf-8` | `public, max-age=60, s-maxage=60` | 无 |
+
+不勾选 `release` 的构建不访问 R2。官网构建时读取 R2 上的两份清单，分别得到两个平台已上线的版本，下载按钮直链到对应版本的安装包；读不到或安装包不存在时退回 GitHub 发布页。
+
+### GitHub Secrets 与 Variables
+
+在仓库 Settings › Secrets and variables › Actions 里配置：
+
+| 类型 | 名称 | 说明 |
+|---|---|---|
+| Secret | `R2_ACCOUNT_ID` | Cloudflare 账号 ID，上传端点为 `https://<账号 ID>.r2.cloudflarestorage.com` |
+| Secret | `R2_ACCESS_KEY_ID` | R2 API Token 的 Access Key ID |
+| Secret | `R2_SECRET_ACCESS_KEY` | R2 API Token 的 Secret Access Key |
+| Variable | `R2_BUCKET` | 可选，默认 `sticker-manager-releases` |
+| Variable | `R2_PUBLIC_BASE_URL` | 可选，默认 `https://dl.wjiajian.dpdns.org`；同时用于清单里的下载地址和官网直链 |
+
+R2 API Token 只授予 `sticker-manager-releases` 这一个桶的 `Object Read & Write` 权限，不与其他项目共用。三个 Secret 缺任何一个，勾选发布的构建都会在打包前失败。
+
+### Cloudflare 控制台配置
+
+启用新发版流程前做一次，按顺序：
+
+1. **建桶**：R2 › Create bucket，名称 `sticker-manager-releases`。不要开启 `*.r2.dev` 公开地址。
+2. **创建 API Token**：R2 › Manage API tokens，权限选 `Object Read & Write`，范围只选这个桶。把 Access Key ID 和 Secret Access Key 填进上面的 Secret。
+3. **绑定自定义域名**：桶的 Settings › Custom Domains 绑定 `dl.wjiajian.dpdns.org`（`wjiajian.dpdns.org` 需托管在 Cloudflare），等状态变为 Active。根域保留给官网或其他服务。
+4. **两条 Cache Rules**：Cloudflare 默认不缓存 `.dmg`、`.exe`、`.zip`、`.gz`、`.json`，在 `wjiajian.dpdns.org` 的 Caching › Cache Rules 里新建：
+   - 主机名等于 `dl.wjiajian.dpdns.org` 且 URI 路径以 `/releases/v` 开头：Eligible for cache，Edge TTL 1 年（单文件须小于 512 MB）。
+   - 主机名等于 `dl.wjiajian.dpdns.org` 且 URI 路径以 `/releases/latest/` 开头：Eligible for cache，Edge TTL 60 秒。
+5. **WAF 与速率限制**：在 Security › WAF 里，对 `dl.wjiajian.dpdns.org` 拦截 `GET`、`HEAD` 以外的请求方法；再加一条速率限制，按单 IP 计数，例如每 10 秒超过 30 次就拦截，避免异常流量刷高 R2 Class B 读取费用。动作用“拦截”，不要用 JS 质询或托管质询，也不要对这个域名开 Bot Fight Mode：应用内更新和命令行下载不是浏览器，过不了质询。
+6. **回填当前最新正式版**：新版本发布前，官网和新客户端都需要 R2 上已有一个版本。把 GitHub 上的最新 Release 同步一份过去（下面以 0.3.3 为例，凭证用 `read -s` 输入，不要写进 shell 历史）：
+
+   ```bash
+   version=0.3.3
+   dir="$(mktemp -d)"
+   gh release download "v$version" --repo wjiajian/sticker-manager --dir "$dir"
+   mkdir "$dir/r2"
+   for name in latest.json latest-windows.json; do
+     sed "s#https://github.com/wjiajian/sticker-manager/releases/download/v$version/#https://dl.wjiajian.dpdns.org/releases/v$version/#g" \
+       "$dir/$name" > "$dir/r2/$name"
+   done
+   read -rs R2_ACCOUNT_ID; read -rs R2_ACCESS_KEY_ID; read -rs R2_SECRET_ACCESS_KEY
+   export R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
+   VERSION=$version node .github/scripts/r2-upload.mjs \
+     "$dir"/sticker-manager_"$version"_* "$dir/r2/latest.json" "$dir/r2/latest-windows.json"
+   ```
+
+   然后连续运行两次 `curl -sS -o /dev/null -D - https://dl.wjiajian.dpdns.org/releases/latest/latest.json`（Cloudflare 对 `HEAD` 请求不入缓存，需用 `GET` 验证），确认第二次请求的响应头出现 `cf-cache-status: HIT`，再手动运行一次「部署官网」。
+
+### 重传同一版本
+
+`releases/v<版本>/` 视为不可变，边缘缓存 1 年。出了问题尽量递增补丁号重新发版。确实要用同一个版本号重新勾选发布时，workflow 会覆盖 R2 上的对象，但 Cloudflare 边缘仍可能返回旧文件，而新清单里的签名对应新文件，客户端会因签名不符拒绝安装。上传后必须到 Caching › Configuration › Purge Cache 按 URL 清除这个版本目录下重传过的文件，以及 `releases/latest/` 下对应的清单。
 
 ## 首次打开
 

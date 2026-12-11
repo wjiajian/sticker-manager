@@ -1,7 +1,10 @@
 {
   "plugins": {
     "updater": {
-      "endpoints": ["https://github.com/wjiajian/sticker-manager/releases/latest/download/latest-windows.json"]
+      "endpoints": [
+        "https://dl.wjiajian.dpdns.org/releases/latest/latest-windows.json",
+        "https://github.com/wjiajian/sticker-manager/releases/latest/download/latest-windows.json"
+      ]
     }
   },
   "bundle": {

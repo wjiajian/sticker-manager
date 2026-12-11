@@ -47,6 +47,22 @@ jobs:
           fi
           echo "value=$version" >> "$GITHUB_OUTPUT"
 
+      # 发版先传 R2 再传 GitHub Releases（ADR 0007）。缺 R2 凭证时在打包前就失败，避免只发出半边渠道。
+      - if: inputs.release
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          missing=()
+          for name in R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
+            if [ -z "${!name}" ]; then missing+=("$name"); fi
+          done
+          if [ ${#missing[@]} -ne 0 ]; then
+            echo "::error::发布需要仓库 Secret ${missing[*]}（Cloudflare R2 凭证），见 docs/packaging.md"
+            exit 1
+          fi
+
       # 有更新签名私钥时同时生成更新包（.app.tar.gz 及签名）；发布到 Release 必须有私钥，
       # 否则新 Release 没有 latest.json，已安装的应用检查更新会失败。
       # CI=true 跳过 DMG 的访达窗口美化
@@ -81,12 +97,16 @@ jobs:
           mkdir -p target/release/bundle/release
           cp "${dmgs[0]}" "target/release/bundle/release/sticker-manager_${VERSION}_${arch}.dmg"
 
-      # 生成 latest.json，同时把 CHANGELOG 对应小节写成 Release 说明（release-notes.md）。
+      # 生成两套 latest.json：updater/ 里的给 GitHub Releases，r2/ 里的给 R2（只有下载地址不同），
+      # 同时把 CHANGELOG 对应小节写成 Release 说明（release-notes.md）。
       - if: steps.build.outputs.updater == 'true'
         env:
           VERSION: ${{ steps.version.outputs.value }}
           BASE_URL: https://github.com/${{ github.repository }}/releases/download/v${{ steps.version.outputs.value }}
-        run: node .github/scripts/updater-manifest.mjs
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL || 'https://dl.wjiajian.dpdns.org' }}
+        run: |
+          R2_BASE_URL="$(printf '%s' "$R2_PUBLIC_BASE_URL" | sed 's#/*$##')/releases/v${VERSION}" \
+            node .github/scripts/updater-manifest.mjs
 
       - uses: actions/upload-artifact@v4
         with:
@@ -96,6 +116,22 @@ jobs:
             target/release/bundle/updater/*
           if-no-files-found: error
           retention-days: 14
+
+      # 先传 R2：版本目录里的 DMG 和更新包全部成功后才传 releases/latest/latest.json。
+      # 这一步失败时整个 job 停止，不会再发 GitHub Release。
+      - if: inputs.release
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ vars.R2_BUCKET || 'sticker-manager-releases' }}
+          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL || 'https://dl.wjiajian.dpdns.org' }}
+        run: |
+          node .github/scripts/r2-upload.mjs \
+            target/release/bundle/release/*.dmg \
+            target/release/bundle/updater/*.app.tar.gz \
+            target/release/bundle/r2/latest.json
 
       # 新建 Release 时用 CHANGELOG 对应小节作说明；Release 已存在时只覆盖上传 DMG、更新包和 latest.json，不改说明
       - if: inputs.release
