@@ -321,7 +321,11 @@ try {
   await preferences();
   await until(() => main.evaluate("document.querySelector('[data-nav=ball]').getAttribute('aria-current') === 'page'"), "ball page selected");
   assert.equal(await main.evaluate(visibleSections), "ball", "page mode shows only the selected section");
-  assert.equal(await main.evaluate("document.activeElement?.closest('[data-section]')?.dataset.section"), "ball", "switching focuses the section heading");
+  assert.equal(
+    await main.evaluate("document.activeElement === document.querySelector('dialog[open] [data-section=ball] > h3')"),
+    true,
+    "switching focuses the section heading",
+  );
   assert.ok(await main.evaluate(`(() => {
     const dialog = document.querySelector('dialog[open]');
     const header = dialog.querySelector('header').getBoundingClientRect();
@@ -330,8 +334,13 @@ try {
   await main.evaluate(`window.originalSlider = document.querySelector('${slider}')`);
   await search("zzz");
   await until(() => main.evaluate("document.querySelectorAll('dialog[open] [data-section]:not([hidden])').length === 0 && [...document.querySelectorAll('dialog button')].some(b => b.textContent === '清空搜索' && b.offsetWidth)"), "empty search results");
-  assert.ok(await main.evaluate("[...document.querySelectorAll('dialog[open] [data-nav]')].every(b => !b.disabled && !b.hasAttribute('aria-current'))"),
-    "search keeps every section clickable and selects none");
+  assert.ok(
+    await main.evaluate(`(() => {
+      const buttons = [...document.querySelectorAll('dialog[open] [data-nav]')];
+      return buttons.length === 8 && buttons.every(b => !b.disabled && !b.hasAttribute('aria-current'));
+    })()`),
+    "search keeps all eight sections clickable and selects none",
+  );
   await main.evaluate("document.querySelector('dialog button[aria-label=清空搜索]').click()");
   await until(() => main.evaluate(`${visibleSections} === 'ball' && document.querySelector('${slider}') === window.originalSlider`), "clearing returns to the ball page");
   await search("恢复默认");
