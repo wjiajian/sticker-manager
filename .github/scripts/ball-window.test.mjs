@@ -201,8 +201,13 @@ async function sizeIs(size) {
 async function preferences() {
   await main.evaluate("[...document.querySelectorAll('button')].find(b => b.textContent.trim() === '偏好设置').click()");
   await until(() => main.evaluate("!!document.querySelector('dialog[open]')"), "preferences open");
+  await main.evaluate("document.querySelector('dialog[open] [data-nav=ball]').click()");
   await until(() => main.evaluate(`!!document.querySelector('${slider}:not(:disabled)')`), "size slider enabled");
-  await main.evaluate(`document.querySelector('${slider}').scrollIntoView({ block: "center", behavior: "instant" })`);
+}
+const visibleSections = "[...document.querySelectorAll('dialog[open] [data-section]:not([hidden])')].map(s => s.dataset.section).join()";
+async function search(text) {
+  await main.evaluate("document.querySelector('dialog[open] input[type=search]').focus()");
+  await main.send("Input.insertText", { text });
 }
 async function dragToMaximum() {
   const rect = await main.evaluate(`(() => { const r = document.querySelector('${slider}').getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })()`);
@@ -314,17 +319,36 @@ try {
   await start();
   await sizeIs(80);
   await preferences();
-  await main.evaluate("document.querySelector('[data-nav=ball]').click()");
-  await until(() => main.evaluate("document.querySelector('[data-nav=ball]').getAttribute('aria-current') === 'location'"), "ball anchor selected");
+  await until(() => main.evaluate("document.querySelector('[data-nav=ball]').getAttribute('aria-current') === 'page'"), "ball page selected");
+  assert.equal(await main.evaluate(visibleSections), "ball", "page mode shows only the selected section");
+  assert.equal(
+    await main.evaluate("document.activeElement === document.querySelector('dialog[open] [data-section=ball] > h3')"),
+    true,
+    "switching focuses the section heading",
+  );
   assert.ok(await main.evaluate(`(() => {
     const dialog = document.querySelector('dialog[open]');
     const header = dialog.querySelector('header').getBoundingClientRect();
     return header.top >= dialog.getBoundingClientRect().top && dialog.scrollTop === 0;
-  })()`), "anchor navigation keeps the toolbar visible");
-  await main.evaluate(`window.originalSlider = document.querySelector('${slider}'); document.querySelector('dialog input[type=search]').focus()`);
-  await main.send("Input.insertText", { text: "zzz" });
+  })()`), "page navigation keeps the toolbar visible");
+  await main.evaluate(`window.originalSlider = document.querySelector('${slider}')`);
+  await search("zzz");
   await until(() => main.evaluate("document.querySelectorAll('dialog[open] [data-section]:not([hidden])').length === 0 && [...document.querySelectorAll('dialog button')].some(b => b.textContent === '清空搜索' && b.offsetWidth)"), "empty search results");
+  assert.ok(
+    await main.evaluate(`(() => {
+      const buttons = [...document.querySelectorAll('dialog[open] [data-nav]')];
+      return buttons.length === 8 && buttons.every(b => !b.disabled && !b.hasAttribute('aria-current'));
+    })()`),
+    "search keeps all eight sections clickable and selects none",
+  );
   await main.evaluate("document.querySelector('dialog button[aria-label=清空搜索]').click()");
+  await until(() => main.evaluate(`${visibleSections} === 'ball' && document.querySelector('${slider}') === window.originalSlider`), "clearing returns to the ball page");
+  await search("恢复默认");
+  await until(() => main.evaluate(`${visibleSections} === 'ball,panel,library'`), "search spans sections");
+  await main.evaluate("document.querySelector('dialog[open] [data-nav=appearance]').click()");
+  await until(() => main.evaluate(`${visibleSections} === 'appearance' && document.querySelector('dialog[open] input[type=search]').value === ''`), "section click clears the search");
+  assert.equal(await main.evaluate("document.querySelector('[data-nav=appearance]').getAttribute('aria-current')"), "page");
+  await main.evaluate("document.querySelector('dialog[open] [data-nav=ball]').click()");
   await until(() => main.evaluate(`document.querySelector('${slider}') === window.originalSlider`), "slider remains mounted");
   await main.evaluate(`document.querySelector('${slider}').focus()`);
   await key("keyDown", "Home", 36);
