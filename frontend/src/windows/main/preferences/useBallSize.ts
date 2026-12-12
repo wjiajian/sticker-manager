@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent, type RefObject } from "react";
-import { ipc, type Settings } from "../../lib/ipc";
+import { ipc, type Settings } from "../../../lib/ipc";
 
 type BallSizeAction = { kind: "preview"; size: number | null } | { kind: "commit"; size: number };
 export const BALL_SIZE = { min: 40, max: 80, step: 4, default: 56 };

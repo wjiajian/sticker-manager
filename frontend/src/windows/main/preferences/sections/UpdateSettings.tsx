@@ -1,9 +1,9 @@
-import { Button } from "../../components/Button";
-import { Switch } from "../../components/Switch";
-import type { Settings, UpdateStatus } from "../../lib/ipc";
-import { ControlSkeleton, InlineError, SettingRow } from "./PreferencesLayout";
-import { downloadLabel, focusOpener } from "./useUpdate";
-import { syncTime } from "./useSyncStatus";
+import { Button } from "../../../../components/Button";
+import { Switch } from "../../../../components/Switch";
+import type { Settings, UpdateStatus } from "../../../../lib/ipc";
+import { ControlSkeleton, InlineError, SettingRow } from "../PreferencesLayout";
+import { downloadLabel, focusOpener } from "../../useUpdate";
+import { syncTime } from "../../useSyncStatus";
 
 export function UpdateSettings({ prefix, update, updateReadFailed, settings, loading, busy, checkError, onCheck, onShow, onAuto }: {
   prefix: string; update?: UpdateStatus; updateReadFailed: boolean; settings: Settings | null; loading: boolean; busy: boolean;

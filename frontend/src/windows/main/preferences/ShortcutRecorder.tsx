@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ipc, type ShortcutCandidate } from "../../lib/ipc";
-import { mergePanelShortcut, usePanelShortcut } from "../../lib/panelShortcut";
-import { platform } from "../../lib/platform";
+import { ipc, type ShortcutCandidate } from "../../../lib/ipc";
+import { mergePanelShortcut, usePanelShortcut } from "../../../lib/panelShortcut";
+import { platform } from "../../../lib/platform";
 
 // 跨卸载/重新打开也串行：旧会话的 end 必须先于新会话的 begin。
 let queue: Promise<unknown> = Promise.resolve();

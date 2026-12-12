@@ -2,40 +2,36 @@ import { CheckIcon, MagnifyingGlassIcon, XCircleIcon, XIcon } from "@phosphor-ic
 import { listen } from "@tauri-apps/api/event";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Button } from "../../components/Button";
-import { SegmentedControl } from "../../components/SegmentedControl";
-import { Switch } from "../../components/Switch";
-import { ipc, type LibraryLocation, type MoveStatus, type Settings, type SyncStatus, type UpdateStatus } from "../../lib/ipc";
-import { usePanelShortcut } from "../../lib/panelShortcut";
-import { platform } from "../../lib/platform";
-import { useLibraryOverview } from "../../lib/queries";
-import { useStatusEvent } from "../../lib/useStatusEvent";
-import { exportBusy, exportDismissed, startExport, useExportStore } from "../../stores/export";
-import { BallSizeSetting } from "./BallSizeSetting";
-import { ExportStatusContent } from "./ExportBar";
-import { LibrarySettings } from "./LibrarySettings";
-import { ControlSkeleton, InlineError, PreferencesFilterContext, PrefSection, SettingRow } from "./PreferencesLayout";
+import { ipc, type LibraryLocation, type MoveStatus, type Settings, type SyncStatus, type UpdateStatus } from "../../../lib/ipc";
+import { usePanelShortcut } from "../../../lib/panelShortcut";
+import { platform } from "../../../lib/platform";
+import { useLibraryOverview } from "../../../lib/queries";
+import { useStatusEvent } from "../../../lib/useStatusEvent";
+import { exportBusy, exportDismissed, useExportStore } from "../../../stores/export";
+import { InlineError, PreferencesViewContext, PrefSection, SettingRow } from "./PreferencesLayout";
 import { failure, percentage, PreferencesNav, type NavStatus } from "./PreferencesNav";
-import { matchPreferences, type SectionId } from "./preferencesSections";
-import { ShortcutRecorder } from "./ShortcutRecorder";
-import { SyncPreferences } from "./SyncPreferences";
-import { UpdateSettings } from "./UpdateSettings";
+import { createPreferencesView, DEFAULT_SECTION, focusTarget, type SectionId } from "./preferencesSections";
+import { AppearanceSettings, appearanceLabel } from "./sections/AppearanceSettings";
+import { BallSettings } from "./sections/BallSettings";
+import { ExportSettings } from "./sections/ExportSettings";
+import { LibrarySettings } from "./sections/LibrarySettings";
+import { PanelSettings } from "./sections/PanelSettings";
+import { StartupSettings } from "./sections/StartupSettings";
+import { SyncPreferences } from "./sections/SyncPreferences";
+import { UpdateSettings } from "./sections/UpdateSettings";
 import { useBallSize } from "./useBallSize";
-import { useScrollSpy } from "./useScrollSpy";
-import { storageSize, syncLabel } from "./useSyncStatus";
+import { storageSize, syncLabel } from "../useSyncStatus";
 
-const appearanceOptions = [
-  { value: "system", label: "跟随系统" }, { value: "light", label: "浅色" }, { value: "dark", label: "深色" },
-] as const;
-const autoHideOptions = [
-  { value: 3, label: "3 秒" }, { value: 10, label: "10 秒" }, { value: "never", label: "不收起" },
-] as const;
 const sectionFor = {
   appearance: "appearance", autostart: "startup", ball: "ball", "auto-hide": "ball", directory: "library", move: "library", "auto-update": "update",
 } as const;
 
-export function PreferencesDialog({ onClose, sync, syncReadError, focusSync = false, update, updateReadError, onShowUpdate }: {
-  onClose: () => void; sync?: SyncStatus; syncReadError?: string; updateReadError?: string; focusSync?: boolean; update?: UpdateStatus; onShowUpdate: () => void;
+/**
+ * 左侧八个分类各占一页，同一时间只显示一页；输入搜索词时临时改为跨分类显示命中的设置。
+ * 所有分类在对话框打开期间都保持挂载，只用 hidden 切换显隐。
+ */
+export function PreferencesDialog({ onClose, sync, syncReadError, initialSection, update, updateReadError, onShowUpdate }: {
+  onClose: () => void; sync?: SyncStatus; syncReadError?: string; updateReadError?: string; initialSection?: SectionId; update?: UpdateStatus; onShowUpdate: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -45,8 +41,26 @@ export function PreferencesDialog({ onClose, sync, syncReadError, focusSync = fa
   const [input, setInput] = useState("");
   const [query, setQuery] = useState("");
   const clearQuery = useCallback(() => { setInput(""); setQuery(""); }, []);
-  const matched = useMemo(() => matchPreferences(query), [query]);
-  const { active, jumpTo } = useScrollSpy(content, query, clearQuery);
+  // 搜索期间不改当前分类，清空搜索后回到原来的页。
+  const [activeSection, setActiveSection] = useState<SectionId>(initialSection ?? DEFAULT_SECTION);
+  const view = useMemo(() => createPreferencesView(activeSection, query), [activeSection, query]);
+  const focusHeading = useCallback((section: SectionId) => {
+    const root = content.current;
+    if (!root) return;
+    // 不用 scrollIntoView：WKWebView 会连外层对话框一起滚，把顶栏藏起来。
+    root.scrollTop = 0;
+    root.querySelector<HTMLElement>(`[data-section="${section}"] h3`)?.focus({ preventScroll: true });
+  }, []);
+  // 在 DOM 提交、hidden 已解除后同步聚焦，不等 requestAnimationFrame：隐藏的窗口里它可能迟迟不触发。
+  const [focusRequest, setFocusRequest] = useState<{ section: SectionId }>();
+  useLayoutEffect(() => { if (focusRequest) focusHeading(focusRequest.section); }, [focusRequest, focusHeading]);
+  // 搜索词一变，右侧内容整个换掉，从顶部看起。
+  useLayoutEffect(() => { if (content.current) content.current.scrollTop = 0; }, [query]);
+  const select = useCallback((section: SectionId) => {
+    clearQuery();
+    setActiveSection(section);
+    setFocusRequest({ section });
+  }, [clearQuery]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const settingsRef = useRef<Settings | null>(null);
   const [autostart, setAutostart] = useState<boolean | null>(null);
@@ -79,12 +93,16 @@ export function PreferencesDialog({ onClose, sync, syncReadError, focusSync = fa
     flashTimer.current = setTimeout(() => setSavedFlash(false), 2000);
   }
   const ball = useBallSize(settings, settingsRef, setSettings, message => setError("ball", message));
-  useEffect(() => {
-    mounted.current = true;
+  useLayoutEffect(() => {
+    // 在布局阶段打开，后面的布局副作用（退出拦截切到仓库页）才能把焦点放进对话框。
     const element = dialog.current!;
     element.showModal();
-    if (focusSync) jumpTo("sync", { focus: true, smooth: false });
+    if (initialSection) focusHeading(initialSection);
     else search.current?.focus();
+    return () => element.close();
+  }, []);
+  useEffect(() => {
+    mounted.current = true;
     let disposed = false;
     let receivedEvent = false;
     let lastBallSize: number | undefined;
@@ -106,7 +124,6 @@ export function PreferencesDialog({ onClose, sync, syncReadError, focusSync = fa
       disposed = true;
       mounted.current = false;
       clearTimeout(flashTimer.current);
-      element.close();
       void listening.then(cleanup => cleanup(), () => {});
       void ipc.clearLibraryMoveNotice().catch(() => {});
     };
@@ -116,11 +133,10 @@ export function PreferencesDialog({ onClose, sync, syncReadError, focusSync = fa
   useLayoutEffect(() => {
     if (!quitRequests) { handledQuit.current = 0; return; }
     if (handledQuit.current === quitRequests) return;
-    // Even a path-only search hides the move notice. Jump after the filter is cleared.
-    if (input || query) { clearQuery(); return; }
     handledQuit.current = quitRequests;
-    jumpTo("library", { focus: true, smooth: true });
-  }, [quitRequests, input, query, clearQuery, jumpTo]);
+    // 搜索可能把移动进度和取消按钮筛掉，先清空搜索再切到仓库页。
+    select("library");
+  }, [quitRequests, select]);
 
   async function change(kind: keyof typeof sectionFor, operation: () => Promise<unknown>) {
     if (working.current) return;
@@ -190,7 +206,7 @@ ${target.path}
   function clearAndFocus() { clearQuery(); search.current?.focus(); }
   const state = shortcut.data;
   const statuses: Record<SectionId, NavStatus> = {
-    appearance: { text: settings?.appearance === "system" ? "系统" : appearanceOptions.find(option => option.value === settings?.appearance)?.label },
+    appearance: { text: appearanceLabel(settings?.appearance) },
     startup: autoError ? failure : { text: autostart === null ? "" : autostart ? "开启" : "关闭" },
     ball: { text: settings && (settings.ballVisible ? `${ball.displayBallSize} px` : "已隐藏") },
     panel: shortcut.error ? failure : state?.status === "failed" ? { text: "失败", error: true } : { text: state?.status === "disabled" ? "已停用" : state?.label },
@@ -216,7 +232,7 @@ ${target.path}
       if (modifier && event.key.toLowerCase() === "f") { event.preventDefault(); search.current?.focus(); search.current?.select(); }
     }}
     onCancel={event => { event.preventDefault(); cancelDialog(); }}>
-    <PreferencesFilterContext.Provider value={matched}>
+    <PreferencesViewContext.Provider value={view}>
       <div className="grid h-full grid-cols-[192px_minmax(0,1fr)] grid-rows-[64px_minmax(0,1fr)]">
         <header className="flex items-center bg-chrome px-5">
           <h2 id={title} className="text-lg font-semibold">偏好设置</h2>
@@ -231,21 +247,22 @@ ${target.path}
               onCompositionEnd={event => { composing.current = false; setQuery(event.currentTarget.value); }}
               onKeyDown={event => {
                 if (event.nativeEvent.isComposing || composing.current || event.keyCode === 229) return;
-                if (event.key === "Escape" && input) {
-                  // A native search input may clear itself before the dialog gets its cancel event.
+                if (event.key === "Escape") {
+                  // WKWebView 里原生 search 输入框即使为空也会吞掉 Escape，导致外层 dialog 收不到 cancel 事件。
                   event.preventDefault();
                   cancelDialog();
                 }
                 if (event.key === "Enter") {
+                  // 搜索态聚焦首个命中的分类，不清空搜索；分页态聚焦当前分类。
                   event.preventDefault();
-                  const first = matched.sections.values().next().value;
-                  if (first) jumpTo(first, { focus: true, smooth: true });
+                  const target = focusTarget(view);
+                  if (target) setFocusRequest({ section: target });
                 }
               }} />
             {input ? <button type="button" aria-label="清空搜索" title="清空搜索" onClick={clearAndFocus} className="interactive rounded-inset p-1 hover:bg-hover active:scale-98">
               <XCircleIcon size={16} aria-hidden /></button> : <span aria-hidden className="pr-2 text-xs text-ink-secondary">{platform === "macos" ? "⌘F" : "Ctrl+F"}</span>}
           </div>
-          <span className="sr-only" role="status">{query.trim() && (matched.empty ? "没有找到匹配的设置" : `找到 ${matched.items.size} 项设置`)}</span>
+          <span className="sr-only" role="status">{view.mode === "search" && (view.empty ? "没有找到匹配的设置" : `找到 ${view.matched.items.size} 项设置`)}</span>
           <div className="ml-auto flex shrink-0 items-center gap-3">
             <p id={`${title}-save`} className={`flex items-center gap-1 whitespace-nowrap text-xs ${moving ? "text-accent" : "text-ink-secondary"}`}>
               {moving ? "正在移动仓库，完成或取消后才能关闭" : savedFlash ? <><CheckIcon size={16} aria-hidden className="text-synced" />已保存</> : "更改会自动保存"}
@@ -254,40 +271,25 @@ ${target.path}
               className="interactive rounded-control p-2 hover:bg-hover active:scale-98 disabled:opacity-50"><XIcon size={16} aria-hidden /></button>
           </div>
         </div>
-        <PreferencesNav prefix={title} active={active} matched={matched.sections} statuses={statuses} update={update}
-          onJump={id => jumpTo(id, { focus: true, smooth: true })} />
+        <PreferencesNav prefix={title} view={view} statuses={statuses} update={update} onSelect={select} />
         {reading && <span className="sr-only" role="status">正在读取设置</span>}
         <div ref={content} aria-busy={reading} className="flex min-h-0 flex-col gap-12 overflow-y-auto px-6 pt-6 pb-12">
           <InlineError message={loadError} />
           <PrefSection {...page("appearance")}>
-            <SettingRow item="appearance-mode" label={<span id={`${title}-appearance`}>界面外观</span>}>
-              {loading ? <ControlSkeleton shape="segmented" /> : <SegmentedControl labelledBy={`${title}-appearance`} options={appearanceOptions}
-                value={settings?.appearance} disabled={!!busy || !settings} onChange={value => void change("appearance", async () => setSettings(await ipc.setAppearance(value)))} />}
-            </SettingRow>
+            <AppearanceSettings prefix={title} settings={settings} loading={loading} busy={!!busy}
+              onChange={value => void change("appearance", async () => setSettings(await ipc.setAppearance(value)))} />
           </PrefSection>
           <PrefSection {...page("startup")}>
-            <SettingRow item="autostart" label={<span id={`${title}-autostart`}>开机时自动启动</span>}>
-              {autostart === null && !autoError ? <ControlSkeleton shape="toggle" /> : <Switch aria-labelledby={`${title}-autostart`}
-                aria-describedby={autoError ? `${title}-auto-error` : undefined} checked={autostart === true} disabled={!!busy || autostart === null}
-                onClick={() => void change("autostart", toggleAutostart)} />}
-            </SettingRow>
-            <InlineError id={`${title}-auto-error`} message={autoError} />
+            <StartupSettings prefix={title} autostart={autostart} error={autoError} busy={!!busy} onToggle={() => void change("autostart", toggleAutostart)} />
           </PrefSection>
           <PrefSection {...page("ball")}>
-            <SettingRow item="ball-visible" label={<span id={`${title}-ball`}>显示悬浮球</span>}>
-              {loading ? <ControlSkeleton shape="toggle" /> : <Switch aria-labelledby={`${title}-ball`} checked={settings?.ballVisible ?? false}
-                disabled={!!busy || !settings} onClick={() => void change("ball", async () => setSettings(await ipc.setBallVisible(!settings!.ballVisible)))} />}
-            </SettingRow>
-            <SettingRow item="ball-autohide" dim={!settings?.ballVisible} label={<span id={`${title}-hide`}>静止后收到屏幕边缘</span>}>
-              {loading ? <ControlSkeleton shape="segmented" /> : <SegmentedControl labelledBy={`${title}-hide`} options={autoHideOptions}
-                value={settings?.ballAutoHideSeconds ?? "never"} disabled={!!busy || !settings?.ballVisible}
-                onChange={value => void change("auto-hide", async () => setSettings(await ipc.setBallAutoHide(value === "never" ? null : value)))} />}
-            </SettingRow>
-            <BallSizeSetting id={`${title}-ball-size`} ball={ball} loading={loading} visible={!!settings?.ballVisible} disabled={!!busy} />
+            <BallSettings prefix={title} settings={settings} ball={ball} loading={loading} busy={!!busy}
+              onToggleVisible={() => void change("ball", async () => setSettings(await ipc.setBallVisible(!settings!.ballVisible)))}
+              onAutoHide={seconds => void change("auto-hide", async () => setSettings(await ipc.setBallAutoHide(seconds)))} />
           </PrefSection>
-          <PrefSection {...page("panel")}><SettingRow item="panel-shortcut" stacked>
-            <ShortcutRecorder active={matched.sections.has("panel")} onRecordingChange={value => { shortcutRecording.current = value; }} />
-          </SettingRow></PrefSection>
+          <PrefSection {...page("panel")}>
+            <PanelSettings active={view.isSectionVisible("panel")} onRecordingChange={value => { shortcutRecording.current = value; }} />
+          </PrefSection>
           <PrefSection {...page("sync")}><SettingRow item="sync" stacked>
             <SyncPreferences status={sync} readError={syncReadError} error={sectionErrors.sync} setError={message => setError("sync", message)} />
           </SettingRow></PrefSection>
@@ -295,25 +297,20 @@ ${target.path}
             <LibrarySettings location={location} move={move} busy={!!busy} exporting={exporting} error={sectionErrors.library} onError={libraryError}
               onMove={restore => void moveLibrary(restore)} onOpen={() => void change("directory", ipc.openLibraryDirectory)} />
           </PrefSection>
-          <PrefSection {...page("export")}><SettingRow item="export" stacked>
-            <p className="text-xs text-ink-secondary">把全部表情按分类导出成图片文件。最近删除里的表情，以及配文、收藏和使用次数不会导出。</p>
-            <div className="flex flex-wrap gap-2">{(["folder", "zip"] as const).map(format =>
-              <Button key={format} disabled={!!busy || !overview.data?.all || exporting || move?.running} onClick={() => void startExport("library", format)}>
-                {format === "folder" ? "导出到文件夹…" : "导出为 .zip…"}
-              </Button>)}</div>
-            <ExportStatusContent key={exports.status?.batch ?? 0} inline />
-          </SettingRow></PrefSection>
+          <PrefSection {...page("export")}>
+            <ExportSettings disabled={!!busy || !overview.data?.all || exporting || !!move?.running} />
+          </PrefSection>
           <PrefSection {...page("update")}>
             <UpdateSettings prefix={title} update={update} settings={settings} loading={loading} busy={!!busy} checkError={checkError ?? updateReadError ?? null} updateReadFailed={!!updateReadError}
               onShow={onShowUpdate} onCheck={() => { setCheckError(null); void ipc.checkUpdate().catch(e => setCheckError(String(e))); }}
               onAuto={() => void change("auto-update", async () => setSettings(await ipc.setAutoCheckUpdates(!settings!.autoCheckUpdates)))} />
           </PrefSection>
-          {matched.empty && <div className="m-auto flex max-w-full flex-col items-center gap-3 text-center">
+          {view.empty && <div className="m-auto flex max-w-full flex-col items-center gap-3 text-center">
             <MagnifyingGlassIcon size={48} aria-hidden className="text-ink-secondary" /><p className="break-all text-base">没有找到和“{query}”有关的设置</p>
             <p className="text-sm text-ink-secondary">换个关键词，或<button type="button" className="rounded-inset underline underline-offset-4" onClick={clearAndFocus}>清空搜索</button></p>
           </div>}
         </div>
       </div>
-    </PreferencesFilterContext.Provider>
+    </PreferencesViewContext.Provider>
   </dialog>;
 }

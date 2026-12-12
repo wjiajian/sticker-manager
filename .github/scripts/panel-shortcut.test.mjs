@@ -105,15 +105,16 @@ const invoke = (client, command, args = {}) => client.evaluate(
 const saved = async () => JSON.parse(await readFile(join(library, "local/settings.json"), "utf8"));
 
 const state = () => invoke(main, "panel_shortcut_state");
-const recorder = "[...document.querySelectorAll('dialog[open] [data-section=panel] button')].find(b => b.querySelector('kbd'))";
+const recorder = "[...document.querySelectorAll('dialog[open] [data-section=panel]:not([hidden]) button')].find(b => b.querySelector('kbd'))";
 const clickText = (text) => main.evaluate(`(() => {
-  const button = [...document.querySelectorAll('dialog[open] [data-section=panel] button')].find(b => b.textContent.trim() === ${JSON.stringify(text)});
+  const button = [...document.querySelectorAll('dialog[open] [data-section=panel]:not([hidden]) button')].find(b => b.textContent.trim() === ${JSON.stringify(text)});
   if (!button) throw new Error('Button not found: ' + ${JSON.stringify(text)});
   button.click();
 })()`);
 async function preferences() {
   await main.evaluate("[...document.querySelectorAll('button')].find(b => b.textContent.trim() === '偏好设置').click()");
   await until(() => main.evaluate("!!document.querySelector('dialog[open]')"), "preferences open");
+  await main.evaluate("document.querySelector('dialog[open] [data-nav=panel]').click()");
   await until(() => main.evaluate(`!!(${recorder}) && !(${recorder}).disabled`), "recorder enabled");
 }
 async function begin() {
@@ -160,6 +161,11 @@ try {
   await shortcutIs("Ctrl+Alt+KeyK");
   await begin();
   await main.evaluate(`(${recorder}).blur()`);
+  await shortcutIs("Ctrl+Alt+KeyK");
+  await begin();
+  await main.evaluate("document.querySelector('dialog[open] [data-nav=appearance]').click()");
+  await until(async () => (await state()).recordingId === null, "leaving the panel page cancels recording");
+  await main.evaluate("document.querySelector('dialog[open] [data-nav=panel]').click()");
   await shortcutIs("Ctrl+Alt+KeyK");
 
   // Native success emits before the IPC Promise settles. UI must stay saving.

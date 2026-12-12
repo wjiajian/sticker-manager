@@ -1,16 +1,16 @@
 import { CaretDownIcon } from "@phosphor-icons/react";
-import { PathSlot } from "../../components/PathSlot";
-import { ProgressBar } from "../../components/ProgressBar";
-import { SegmentedControl } from "../../components/SegmentedControl";
-import { Skeleton, useDelayedLoading } from "../../components/Skeleton";
-import { InlineError } from "./PreferencesLayout";
+import { PathSlot } from "../../../../components/PathSlot";
+import { ProgressBar } from "../../../../components/ProgressBar";
+import { SegmentedControl } from "../../../../components/SegmentedControl";
+import { Skeleton, useDelayedLoading } from "../../../../components/Skeleton";
+import { InlineError } from "../PreferencesLayout";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { open, confirm } from "@tauri-apps/plugin-dialog";
 import { useQueryClient } from "@tanstack/react-query";
-import { Switch } from "../../components/Switch";
-import { Button } from "../../components/Button";
-import { ipc, type SyncStatus, type SyncBackend, type NetworkTarget, type SyncTargetInfo, type SyncCredentials } from "../../lib/ipc";
-import { progressLabel, syncStateLabel, syncTime, waitingNote } from "./useSyncStatus";
+import { Switch } from "../../../../components/Switch";
+import { Button } from "../../../../components/Button";
+import { ipc, type SyncStatus, type SyncBackend, type NetworkTarget, type SyncTargetInfo, type SyncCredentials } from "../../../../lib/ipc";
+import { progressLabel, syncStateLabel, syncTime, waitingNote } from "../../useSyncStatus";
 
 const backends = { folder: "同步文件夹", webdav: "WebDAV", r2: "Cloudflare R2", s3: "S3 兼容" };
 const inputStyle = "min-w-0 w-full rounded-control border border-line bg-surface px-3 py-2 text-sm disabled:opacity-50";

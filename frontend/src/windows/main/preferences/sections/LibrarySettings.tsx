@@ -1,11 +1,11 @@
-import { Button } from "../../components/Button";
-import { PathSlot } from "../../components/PathSlot";
-import { ProgressBar } from "../../components/ProgressBar";
-import { Skeleton, useDelayedLoading } from "../../components/Skeleton";
-import { ipc, type LibraryLocation, type MoveStatus } from "../../lib/ipc";
-import { InlineError, SettingRow } from "./PreferencesLayout";
-import { percentage } from "./PreferencesNav";
-import { storageSize } from "./useSyncStatus";
+import { Button } from "../../../../components/Button";
+import { PathSlot } from "../../../../components/PathSlot";
+import { ProgressBar } from "../../../../components/ProgressBar";
+import { Skeleton, useDelayedLoading } from "../../../../components/Skeleton";
+import { ipc, type LibraryLocation, type MoveStatus } from "../../../../lib/ipc";
+import { InlineError, SettingRow } from "../PreferencesLayout";
+import { percentage } from "../PreferencesNav";
+import { storageSize } from "../../useSyncStatus";
 
 export function LibrarySettings({ location, move, busy, exporting, error, onError, onOpen, onMove }: {
   location: LibraryLocation | null; move: MoveStatus | null; busy: boolean; exporting: boolean; error?: string;
