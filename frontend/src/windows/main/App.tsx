@@ -110,6 +110,11 @@ export function App() {
         />
       )}
       <TitleBar busy={busy} onChoose={choose} onPaste={importing.paste} sync={sync.data} onSync={(button) => openSync(button)} />
+      <div role="status" aria-atomic="true" className="pointer-events-none fixed inset-x-0 bottom-6 z-50 flex justify-center">
+        {importing.dragPrompt && <p className="max-w-1/2 rounded-card border border-line bg-surface px-4 py-2 text-center wrap-anywhere text-ink">
+          {importing.dragPrompt}
+        </p>}
+      </div>
       {status && <div role="status" aria-atomic="true" className="max-h-24 shrink-0 overflow-y-auto whitespace-pre-line text-ink-secondary">
         <p className="px-6 py-2">{status}</p>
       </div>}

@@ -951,11 +951,11 @@ impl IDropTarget_Impl for WebviewDropTarget_Impl {
                     staging::emit(app, ExternalDrop::ReceivingDone);
                 }
             }
-            self.leave();
             let target = self
                 .app
                 .state::<ExternalDropTargets>()
                 .request(&self.app, client_position(self.root, pt));
+            self.leave();
             staging::emit(&self.app, ExternalDrop::Receiving);
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let result = data
