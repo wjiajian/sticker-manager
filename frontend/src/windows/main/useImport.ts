@@ -131,7 +131,11 @@ export function useImport(claimDragDrop: (event: DragDropEvent) => DragDropRoute
     getCurrentWebview().onDragDropEvent(({ payload }) => {
       if (disposed) return;
       const route = claimDragDrop(payload);
-      if (route === "ignore") return;
+      if (route === "ignore") {
+        // 带副本路径的 enter 把会话切回内部，清掉之前外部拖入留下的提示和高亮。
+        if (payload.type === "enter") clearExternalHover();
+        return;
+      }
       if (route === "internal" || hasOpenDialog()) {
         clearExternalHover();
         return;

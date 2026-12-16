@@ -77,3 +77,28 @@ test("drop paths determine ownership even without a matching enter", () => {
   assert.equal(routeDragDrop(session, drop(other)), "external");
   assert.equal(routeDragDrop(session, drop(other, String.raw`C:\Temp\export-1\cat.png`)), "internal");
 });
+
+test("a decomposed (NFD) copy path still matches the outgoing drag", () => {
+  const session = { path: "/var/tmp/export-1/\u732b\u732b-\u00e9.png", ended: true, owner: "internal" } satisfies DragSession;
+  assert.equal(routeDragDrop(session, drop("/var/tmp/export-1/\u732b\u732b-e\u0301.png")), "internal");
+});
+
+test("dragging out of the window and back keeps the active drag internal", () => {
+  const session = outgoing();
+  for (const event of [enter(copy), over, leave, enter(copy), over, drop(copy)]) {
+    assert.equal(routeDragDrop(session, event), "internal");
+  }
+});
+
+test("a leave right after release stays internal so the sidebar highlight is cleared", () => {
+  const session = outgoing();
+  session.ended = true;
+  assert.equal(routeDragDrop(session, leave), "internal");
+});
+
+test("an enter without paths after release is treated as external", () => {
+  const session = outgoing();
+  session.ended = true;
+  assert.equal(routeDragDrop(session, enter()), "external");
+  assert.equal(routeDragDrop(session, over), "external");
+});

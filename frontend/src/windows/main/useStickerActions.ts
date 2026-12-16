@@ -38,6 +38,8 @@ interface Outgoing extends DragSession {
 
 /** 操作结果与撤销入口的显示时长。 */
 const UNDO_MS = 10_000;
+/** 系统拖拽结束后，webview 还可能收到排队的拖放事件，会话要再保留这么久。 */
+const LATE_DRAG_EVENT_MS = 1000;
 
 export function useStickerActions(stickers: Sticker[]) {
   const client = useQueryClient();
@@ -275,7 +277,9 @@ export function useStickerActions(stickers: Sticker[]) {
       } finally {
         useStickerDragStore.getState().clear();
         current.ended = true;
-        if (!dropped || current.droppedHere) release(current);
+        if (current.droppedHere) release(current);
+        // 取消或拖到不接收的地方：不会再有放下事件，但迟到的悬停事件仍要被会话认领，不能当成外部拖入。
+        else if (!dropped) setTimeout(() => release(current), LATE_DRAG_EVENT_MS);
       }
       // 等待放在 perform 之外，不挡住紧接着的下一次拖出或复制。
       if (dropped && !current.droppedHere) void settleDrop(sticker.id, current);
@@ -286,7 +290,7 @@ export function useStickerActions(stickers: Sticker[]) {
   async function settleDrop(id: string, current: Outgoing) {
     await new Promise<void>((resolve) => {
       current.settle = resolve;
-      setTimeout(resolve, 1000);
+      setTimeout(resolve, LATE_DRAG_EVENT_MS);
     });
     release(current);
     if (current.droppedHere) return;
