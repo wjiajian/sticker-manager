@@ -4,7 +4,7 @@ import {
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState } from "react";
-import { ipc, type LibraryView, type StickerCursor, type StickerPage, type StickerPageFilter } from "./ipc";
+import { ipc, type ImportTarget, type LibraryView, type StickerCursor, type StickerPage, type StickerPageFilter } from "./ipc";
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -86,7 +86,7 @@ export function useLibraryChangedEvents() {
 
 export function useImportStickers() {
   return useMutation({
-    mutationFn: ({ paths, categoryId = null }: { paths: string[]; categoryId?: string | null }) =>
-      ipc.importStickers(paths, categoryId),
+    mutationFn: ({ paths, target = { kind: "default" } }: { paths: string[]; target?: ImportTarget }) =>
+      ipc.importStickers(paths, target),
   });
 }

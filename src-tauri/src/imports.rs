@@ -7,7 +7,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use sticker_core::{ImportProgress, ImportReport, Library};
+use sticker_core::{ImportProgress, ImportReport, ImportTarget, Library};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Clone, Default, Serialize)]
@@ -69,16 +69,16 @@ pub async fn run(
     app: AppHandle,
     paths: Vec<PathBuf>,
     ball: bool,
-    category_id: Option<String>,
+    target: ImportTarget,
 ) -> Result<ImportReport, String> {
-    run_with_report(app, paths, ball, category_id, |_| {}).await
+    run_with_report(app, paths, ball, target, |_| {}).await
 }
 
 pub async fn run_with_report(
     app: AppHandle,
     paths: Vec<PathBuf>,
     ball: bool,
-    category_id: Option<String>,
+    target: ImportTarget,
     amend: impl FnOnce(&mut ImportReport) + Send + 'static,
 ) -> Result<ImportReport, String> {
     let jobs = app.state::<crate::jobs::LibraryJobs>();
@@ -91,10 +91,10 @@ pub async fn run_with_report(
         let library = handle.state::<Mutex<Library>>();
         let mut progress_event = Instant::now() - Duration::from_secs(1);
         let mut changed_event = Instant::now();
-        let mut report = sticker_core::import_paths_with_progress_into_category(
+        let mut report = sticker_core::import_paths_with_progress_with_target(
             &library,
             &paths,
-            category_id.as_deref(),
+            &target,
             &|| state.cancelled.load(Ordering::Relaxed),
             &mut |progress| {
                 if progress_event.elapsed() >= Duration::from_millis(150)

@@ -81,6 +81,15 @@ export interface ImportCategoryConflict {
   currentCategory: Category;
 }
 
+export type ImportTarget =
+  | { kind: "default" }
+  | { kind: "category"; id: string }
+  | { kind: "uncategorized" };
+
+export type ImportReportTarget =
+  | { kind: "category"; category: Category }
+  | { kind: "uncategorized" };
+
 export interface ImportReport {
   added: number;
   existing: number;
@@ -90,7 +99,7 @@ export interface ImportReport {
   failures: ImportFailure[];
   stickerIds: string[];
   cancelled: boolean;
-  targetCategory: Category | null;
+  target: ImportReportTarget | null;
   categoryConflicts: ImportCategoryConflict[];
   rejectedForCategory: RejectedCategoryImport[];
 }
@@ -124,7 +133,7 @@ export const ipc = {
   hidePreview: () => invoke<void>("hide_preview"),
   previewSession: () => invoke<PreviewRequest | null>("preview_session"),
   previewReady: (requestId: number, cardHeight: number) => invoke<boolean>("preview_ready", { requestId, cardHeight }),
-  importClipboard: (categoryId: string | null = null) => invoke<ClipboardImport>("import_clipboard", { categoryId }),
+  importClipboard: (target: ImportTarget = { kind: "default" }) => invoke<ClipboardImport>("import_clipboard", { target }),
   importStatus: () => invoke<ImportStatus>("import_status"),
   cancelImport: () => invoke<void>("cancel_import"),
   setStickersCategory: (ids: string[], categoryId: string | null) => invoke<number>("set_stickers_category", { ids, categoryId }),
@@ -207,8 +216,8 @@ export const ipc = {
   setStickerCategory: (stickerId: string, categoryId: string | null) => invoke<void>("set_sticker_category", { stickerId, categoryId }),
   setStickerName: (id: string, name: string) => invoke<void>("set_sticker_name", { id, name }),
   setStickerCaption: (id: string, caption: string) => invoke<void>("set_sticker_caption", { id, caption }),
-  importStickers: (paths: string[], categoryId: string | null = null) => invoke<ImportReport>("import_stickers", { paths, categoryId }),
-  resolveExternalDrop: (id: number, categoryId: string | null) => invoke<void>("resolve_external_drop", { id, categoryId }),
+  importStickers: (paths: string[], target: ImportTarget = { kind: "default" }) => invoke<ImportReport>("import_stickers", { paths, target }),
+  resolveExternalDrop: (id: number, target: ImportTarget | null) => invoke<void>("resolve_external_drop", { id, target }),
   copySticker: (id: string, fileOnly: boolean) => invoke<void>("copy_sticker", { id, fileOnly }),
   prepareStickerDrag: (id: string, scale: number) => invoke<PreparedDrag>("prepare_sticker_drag", { id, scale }),
   startStickerDrag: (path: string, iconPath: string) => invoke<boolean>("start_sticker_drag", { path, iconPath }),

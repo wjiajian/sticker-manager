@@ -73,7 +73,7 @@ mod windows;
 
 use crate::staging::{Staged, StagingRoot};
 use std::sync::atomic::{AtomicBool, Ordering};
-use sticker_core::ImportReport;
+use sticker_core::{ImportReport, ImportTarget};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(serde::Serialize)]
@@ -96,7 +96,7 @@ impl Drop for Reading {
 async fn import(
     app: AppHandle,
     ball: bool,
-    category_id: Option<String>,
+    target: ImportTarget,
 ) -> Result<ClipboardImport, String> {
     const BUSY: &str = "正在导入另一批表情，请等它完成";
     if READING.swap(true, Ordering::AcqRel) {
@@ -115,7 +115,7 @@ async fn import(
     let read = windows::read(root).await?;
     match read {
         ClipboardRead::Staged(staged) => Ok(ClipboardImport::Imported {
-            report: crate::staging::import(app, staged, ball, category_id).await?,
+            report: crate::staging::import(app, staged, ball, target).await?,
         }),
         ClipboardRead::Empty { remote_only } => Ok(ClipboardImport::Empty {
             message: if remote_only {
@@ -130,14 +130,14 @@ async fn import(
 #[tauri::command]
 pub async fn import_clipboard(
     app: AppHandle,
-    category_id: Option<String>,
+    target: Option<ImportTarget>,
 ) -> Result<ClipboardImport, String> {
-    import(app, false, category_id).await
+    import(app, false, target.unwrap_or_default()).await
 }
 pub fn import_from_ball_menu(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        match import(app.clone(), true, None).await {
+        match import(app.clone(), true, ImportTarget::Default).await {
             Ok(ClipboardImport::Imported { report }) => {
                 let _ = app.emit_to("ball", "external-drop-result", report);
             }

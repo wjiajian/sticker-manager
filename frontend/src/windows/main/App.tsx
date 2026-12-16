@@ -91,20 +91,22 @@ export function App() {
       {preferences.open && <PreferencesDialog onClose={() => preferences.setOpen(false)} sync={sync.data} syncReadError={sync.error ? String(sync.error) : undefined} initialSection={preferences.initialSection}
         update={update.status} updateReadError={update.error ? String(update.error) : undefined} onShowUpdate={update.showDialog} />}
       {update.dialogOpen && <UpdateDialog status={update.status} onClose={update.closeDialog} />}
-      {importing.invalidPrompt && (
+      {importing.activePrompt?.kind === "invalid" && (
         <InvalidCategoryImportDialog
-          prompt={importing.invalidPrompt}
-          onClose={importing.dismissInvalidPrompt}
+          key={importing.activePrompt.id}
+          prompt={importing.activePrompt}
+          onClose={() => importing.dismissPrompt(importing.activePrompt!.id)}
           onSwitchToAll={view === "all" && !searchQuery ? undefined : () => {
-            importing.dismissInvalidPrompt();
+            importing.dismissPrompt(importing.activePrompt!.id);
             setView("all");
           }}
         />
       )}
-      {importing.conflictPrompt && (
+      {importing.activePrompt?.kind === "conflict" && (
         <ImportCategoryConflictDialog
-          prompt={importing.conflictPrompt}
-          onClose={importing.dismissConflictPrompt}
+          key={importing.activePrompt.id}
+          prompt={importing.activePrompt}
+          onClose={() => importing.dismissPrompt(importing.activePrompt!.id)}
         />
       )}
       <TitleBar busy={busy} onChoose={choose} onPaste={importing.paste} sync={sync.data} onSync={(button) => openSync(button)} />

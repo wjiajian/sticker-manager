@@ -19,9 +19,9 @@ pub use device::Device;
 
 pub use error::{Error, Result};
 pub use import::{
-    ImportCategoryConflict, ImportFailure, ImportProgress, ImportReport, RejectedCategoryImport,
-    RejectedCategoryImportKind, import_paths_with_progress,
-    import_paths_with_progress_into_category,
+    ImportCategoryConflict, ImportFailure, ImportProgress, ImportReport, ImportReportTarget,
+    ImportTarget, RejectedCategoryImport, RejectedCategoryImportKind, import_paths_with_progress,
+    import_paths_with_progress_with_target,
 };
 pub use library::{
     Library, LibraryOverview, LibraryView, Sticker, StickerCursor, StickerPage, StickerPageFilter,

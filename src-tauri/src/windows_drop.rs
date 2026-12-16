@@ -793,9 +793,11 @@ struct WebviewDropTarget {
     root: HWND,
     helper: Option<IDropTargetHelper>,
     mode: Cell<Mode>,
+    last_over: Cell<Option<(i32, i32)>>,
 }
 impl WebviewDropTarget_Impl {
     fn leave(&self) {
+        self.last_over.set(None);
         match self.mode.replace(Mode::None) {
             Mode::Paths => {
                 let _ =
@@ -805,6 +807,10 @@ impl WebviewDropTarget_Impl {
             Mode::Native => staging::emit(&self.app, ExternalDrop::Leave),
             Mode::None => {}
         }
+    }
+    fn should_emit_over(&self, pos: DropPosition) -> bool {
+        let bucket = (pos.x.round() as i32, pos.y.round() as i32);
+        self.last_over.replace(Some(bucket)) != Some(bucket)
     }
 }
 #[allow(non_snake_case)]
@@ -844,12 +850,16 @@ impl IDropTarget_Impl for WebviewDropTarget_Impl {
                     },
                 );
             }
-            Mode::Native => staging::emit(
-                &self.app,
-                ExternalDrop::Enter {
-                    position: Some(client_position(self.root, pt)),
-                },
-            ),
+            Mode::Native => {
+                let pos = client_position(self.root, pt);
+                let _ = self.should_emit_over(pos);
+                staging::emit(
+                    &self.app,
+                    ExternalDrop::Enter {
+                        position: Some(pos),
+                    },
+                );
+            }
             Mode::None if self.label == "main" && !supported && paths.is_empty() => staging::emit(
                 &self.app,
                 ExternalDrop::Rejected {
@@ -884,16 +894,15 @@ impl IDropTarget_Impl for WebviewDropTarget_Impl {
                 },
             );
         } else if self.mode.get() == Mode::Native {
-            staging::emit(
-                &self.app,
-                if chosen == DROPEFFECT_NONE {
-                    ExternalDrop::Leave
-                } else {
-                    ExternalDrop::Over {
-                        position: client_position(self.root, pt),
-                    }
-                },
-            );
+            if chosen == DROPEFFECT_NONE {
+                self.last_over.set(None);
+                staging::emit(&self.app, ExternalDrop::Leave);
+            } else {
+                let pos = client_position(self.root, pt);
+                if self.should_emit_over(pos) {
+                    staging::emit(&self.app, ExternalDrop::Over { position: pos });
+                }
+            }
         }
         Ok(())
     }
@@ -1045,6 +1054,7 @@ pub fn install_webview(window: &tauri::WebviewWindow) -> Result<(), String> {
         root,
         helper: create_drop_target_helper(),
         mode: Cell::new(Mode::None),
+        last_over: Cell::new(None),
     }
     .into();
     register_on_window(window, target)

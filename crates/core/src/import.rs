@@ -7,8 +7,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
-use rusqlite::{OptionalExtension, params};
-use serde::Serialize;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -41,6 +41,25 @@ pub struct ImportCategoryConflict {
     pub current_category: Category,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ImportTarget {
+    /// 未指定目标（全部表情、搜索、悬浮球等）：按默认规则导入，文件夹与压缩包按子目录自动分类。
+    #[default]
+    Default,
+    /// 明确导入到指定分类。
+    Category { id: String },
+    /// 明确导入到「未分类」（例如拖放到侧栏「未分类」项上）。
+    Uncategorized,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ImportReportTarget {
+    Category { category: Category },
+    Uncategorized,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportReport {
@@ -54,7 +73,7 @@ pub struct ImportReport {
     pub failures: Vec<ImportFailure>,
     pub sticker_ids: Vec<String>,
     pub cancelled: bool,
-    pub target_category: Option<Category>,
+    pub target: Option<ImportReportTarget>,
     pub category_conflicts: Vec<ImportCategoryConflict>,
     pub rejected_for_category: Vec<RejectedCategoryImport>,
 }
@@ -92,35 +111,53 @@ pub fn import_paths_with_progress(
     cancelled: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(ImportProgress),
 ) -> Result<ImportReport> {
-    import_paths_with_progress_into_category(library, paths, None, cancelled, progress)
+    import_paths_with_progress_with_target(
+        library,
+        paths,
+        &ImportTarget::Default,
+        cancelled,
+        progress,
+    )
 }
 
-/// 指定目标分类时，拒绝文件夹和包含子目录的压缩包，未分类的重复图片顺手归入，
-/// 已在其他分类中的重复图片保持原分类并记录冲突。
-pub fn import_paths_with_progress_into_category(
+/// 指定导入目标时（具体分类或显式「未分类」），拒绝文件夹和包含子目录图片的压缩包；
+/// 归入具体分类时未分类的重复图片顺手归入，已在其他分类中的重复图片保持原分类并记录冲突。
+pub fn import_paths_with_progress_with_target(
     library: &Mutex<Library>,
     paths: &[PathBuf],
-    target_category_id: Option<&str>,
+    target: &ImportTarget,
     cancelled: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(ImportProgress),
 ) -> Result<ImportReport> {
     let mut store = Shared(library);
-    let (root, target_category) = {
+    let (root, report_target) = {
         let guard = store.lock()?;
-        let target = match target_category_id {
-            Some(id) => Some(guard.category_by_id(id)?),
-            None => None,
-        };
-        (guard.root.clone(), target)
+        (guard.root.clone(), resolve_target(&guard.conn, target)?)
     };
     Ok(run(
         &root,
         paths,
-        target_category,
+        report_target,
         cancelled,
         progress,
         &mut store,
     ))
+}
+
+#[derive(Clone, Copy)]
+enum CommitTarget<'a> {
+    Default,
+    Category(&'a str),
+    Uncategorized,
+}
+
+impl ImportReportTarget {
+    fn as_commit_target(&self) -> CommitTarget<'_> {
+        match self {
+            Self::Category { category } => CommitTarget::Category(&category.id),
+            Self::Uncategorized => CommitTarget::Uncategorized,
+        }
+    }
 }
 
 /// 导入写库的一端。准备阶段先查一次重，提交时在事务里再确认。
@@ -130,7 +167,7 @@ trait Store {
     fn commit(
         &mut self,
         prepared: Prepared,
-        target_category_id: Option<&str>,
+        target: CommitTarget<'_>,
         report: &mut ImportReport,
     ) -> Result<()>;
 }
@@ -157,10 +194,10 @@ impl Store for Library {
     fn commit(
         &mut self,
         prepared: Prepared,
-        target_category_id: Option<&str>,
+        target: CommitTarget<'_>,
         report: &mut ImportReport,
     ) -> Result<()> {
-        self.commit_import(prepared, target_category_id, report)
+        self.commit_import(prepared, target, report)
     }
 }
 
@@ -180,11 +217,10 @@ impl Store for Shared<'_> {
     fn commit(
         &mut self,
         prepared: Prepared,
-        target_category_id: Option<&str>,
+        target: CommitTarget<'_>,
         report: &mut ImportReport,
     ) -> Result<()> {
-        self.lock()?
-            .commit_import(prepared, target_category_id, report)
+        self.lock()?.commit_import(prepared, target, report)
     }
 }
 
@@ -195,34 +231,27 @@ impl Library {
         run(&root, paths, None, &|| false, &mut |_| {}, self)
     }
 
-    pub fn import_paths_into_category(
+    pub fn import_paths_with_target(
         &mut self,
         paths: &[PathBuf],
-        target_category_id: Option<&str>,
+        target: &ImportTarget,
     ) -> Result<ImportReport> {
-        let target = match target_category_id {
-            Some(id) => Some(self.category_by_id(id)?),
-            None => None,
-        };
+        let report_target = resolve_target(&self.conn, target)?;
         let root = self.root.clone();
-        Ok(run(&root, paths, target, &|| false, &mut |_| {}, self))
-    }
-
-    fn category_by_id(&self, id: &str) -> Result<Category> {
-        self.conn
-            .query_row(
-                "SELECT id, name, color, position FROM categories WHERE id = ?1",
-                [id],
-                Category::from_row,
-            )
-            .optional()?
-            .ok_or(Error::CategoryUnavailable)
+        Ok(run(
+            &root,
+            paths,
+            report_target,
+            &|| false,
+            &mut |_| {},
+            self,
+        ))
     }
 
     fn commit_import(
         &mut self,
         prepared: Prepared,
-        target_category_id: Option<&str>,
+        target: CommitTarget<'_>,
         report: &mut ImportReport,
     ) -> Result<()> {
         // Library -> files；清理端拿 files 后只 try_lock Library，不反向等待。
@@ -268,36 +297,37 @@ impl Library {
         let mut categorized_existing = false;
         let mut conflict_category: Option<Category> = None;
         if let Some((_, _, _, existing_category_id)) = existing.as_ref() {
-            match (target_category_id, existing_category_id.as_deref()) {
-                (Some(target_id), None) => {
-                    require_category_in_tx(&tx, target_id)?;
+            match (target, existing_category_id.as_deref()) {
+                (CommitTarget::Category(target_id), None) => {
+                    crate::organization::require_category(&tx, target_id)?;
                     tx.execute(
                         "UPDATE stickers SET deleted_at=NULL, category_id=?2 WHERE hash=?1",
                         params![&hash, target_id],
                     )?;
                     categorized_existing = true;
                 }
-                (Some(target_id), Some(current_id)) if current_id != target_id => {
+                (CommitTarget::Category(target_id), Some(current_id))
+                    if current_id != target_id =>
+                {
                     tx.execute("UPDATE stickers SET deleted_at=NULL WHERE hash=?1", [&hash])?;
-                    conflict_category = tx
-                        .query_row(
-                            "SELECT id, name, color, position FROM categories WHERE id = ?1",
-                            [current_id],
-                            Category::from_row,
-                        )
-                        .optional()?;
+                    conflict_category = category_by_id(&tx, current_id)?;
+                }
+                (CommitTarget::Uncategorized, Some(current_id)) => {
+                    tx.execute("UPDATE stickers SET deleted_at=NULL WHERE hash=?1", [&hash])?;
+                    conflict_category = category_by_id(&tx, current_id)?;
                 }
                 _ => {
                     tx.execute("UPDATE stickers SET deleted_at=NULL WHERE hash=?1", [&hash])?;
                 }
             }
         } else {
-            let category_id = match target_category_id {
-                Some(target_id) => {
-                    require_category_in_tx(&tx, target_id)?;
+            let category_id = match target {
+                CommitTarget::Category(target_id) => {
+                    crate::organization::require_category(&tx, target_id)?;
                     Some(target_id.to_owned())
                 }
-                None => match category.as_deref() {
+                CommitTarget::Uncategorized => None,
+                CommitTarget::Default => match category.as_deref() {
                     Some(folder) => crate::organization::category_for_folder(&tx, folder)?,
                     None => None,
                 },
@@ -348,15 +378,25 @@ impl Library {
     }
 }
 
-fn require_category_in_tx(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<()> {
-    if !tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM categories WHERE id = ?1)",
-        [id],
-        |row| row.get::<_, bool>(0),
-    )? {
-        return Err(Error::CategoryUnavailable);
+fn category_by_id(conn: &Connection, id: &str) -> Result<Option<Category>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, name, color, position FROM categories WHERE id = ?1",
+            [id],
+            Category::from_row,
+        )
+        .optional()?)
+}
+
+fn resolve_target(conn: &Connection, target: &ImportTarget) -> Result<Option<ImportReportTarget>> {
+    match target {
+        ImportTarget::Default => Ok(None),
+        ImportTarget::Uncategorized => Ok(Some(ImportReportTarget::Uncategorized)),
+        ImportTarget::Category { id } => {
+            let category = category_by_id(conn, id)?.ok_or(Error::CategoryUnavailable)?;
+            Ok(Some(ImportReportTarget::Category { category }))
+        }
     }
-    Ok(())
 }
 
 struct Prepared {
@@ -513,9 +553,16 @@ fn collect(root: &Path, paths: &[PathBuf], cancelled: &dyn Fn() -> bool) -> Vec<
     inputs
 }
 
-fn rejected_category_inputs(root: &Path, paths: &[PathBuf]) -> Vec<RejectedCategoryImport> {
+fn rejected_category_inputs(
+    root: &Path,
+    paths: &[PathBuf],
+    cancelled: &dyn Fn() -> bool,
+) -> Vec<RejectedCategoryImport> {
     let mut rejected = Vec::new();
     for path in paths {
+        if cancelled() {
+            break;
+        }
         let Ok(metadata) = fs::symlink_metadata(path) else {
             continue;
         };
@@ -536,7 +583,10 @@ fn rejected_category_inputs(root: &Path, paths: &[PathBuf]) -> Vec<RejectedCateg
                 name,
                 kind: RejectedCategoryImportKind::Folder,
             });
-        } else if metadata.is_file() && archive::is_zip(path) && archive::has_subdirectories(path) {
+        } else if metadata.is_file()
+            && archive::is_zip(path)
+            && archive::has_subdirectories(path, cancelled)
+        {
             rejected.push(RejectedCategoryImport {
                 name,
                 kind: RejectedCategoryImportKind::ArchiveWithFolders,
@@ -549,26 +599,36 @@ fn rejected_category_inputs(root: &Path, paths: &[PathBuf]) -> Vec<RejectedCateg
 fn run(
     root: &Path,
     paths: &[PathBuf],
-    target_category: Option<Category>,
+    target: Option<ImportReportTarget>,
     cancelled: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(ImportProgress),
     store: &mut dyn Store,
 ) -> ImportReport {
-    if let Some(target) = &target_category {
-        let rejected = rejected_category_inputs(root, paths);
+    if let Some(target_info) = &target {
+        let rejected = rejected_category_inputs(root, paths, cancelled);
+        if cancelled() {
+            return ImportReport {
+                cancelled: true,
+                target,
+                ..ImportReport::default()
+            };
+        }
         if !rejected.is_empty() {
             return ImportReport {
-                target_category: Some(target.clone()),
+                target: Some(target_info.clone()),
                 rejected_for_category: rejected,
                 ..ImportReport::default()
             };
         }
     }
-    let target_category_id = target_category.as_ref().map(|c| c.id.clone());
+    let commit_target_owned = target.clone();
+    let commit_target = commit_target_owned
+        .as_ref()
+        .map_or(CommitTarget::Default, ImportReportTarget::as_commit_target);
     let inputs = collect(root, paths, cancelled);
     let mut report = ImportReport {
         cancelled: cancelled(),
-        target_category,
+        target,
         ..ImportReport::default()
     };
     let mut state = ImportProgress {
@@ -589,7 +649,7 @@ fn run(
                     &path,
                     &name,
                     folder.as_deref(),
-                    target_category_id.as_deref(),
+                    commit_target,
                     &path,
                     &mut report,
                     store,
@@ -600,7 +660,7 @@ fn run(
                     root,
                     &path,
                     count,
-                    target_category_id.as_deref(),
+                    commit_target,
                     &mut report,
                     &mut state,
                     cancelled,
@@ -631,13 +691,13 @@ fn process(
     path: &Path,
     name: &str,
     category: Option<&str>,
-    target_category_id: Option<&str>,
+    target: CommitTarget<'_>,
     display: &Path,
     report: &mut ImportReport,
     store: &mut dyn Store,
 ) {
     let result = prepare(root, path, name, category, store).and_then(|prepared| match prepared {
-        Some(p) => store.commit(p, target_category_id, report),
+        Some(p) => store.commit(p, target, report),
         None => {
             report.skipped += 1;
             Ok(())

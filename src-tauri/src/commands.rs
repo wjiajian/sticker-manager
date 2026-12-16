@@ -215,17 +215,21 @@ pub async fn import_stickers(
     app: AppHandle,
     window: tauri::WebviewWindow,
     paths: Vec<PathBuf>,
-    category_id: Option<String>,
+    target: Option<sticker_core::ImportTarget>,
 ) -> Result<ImportReport, String> {
     let ball = window.label() == "ball";
-    // 悬浮球导入始终归入未分类，不接受目标分类。
-    let category_id = if ball { None } else { category_id };
-    crate::imports::run(app, paths, ball, category_id).await
+    // 悬浮球导入始终按默认规则进入未分类，不接受目标分类。
+    let target = if ball {
+        sticker_core::ImportTarget::Default
+    } else {
+        target.unwrap_or_default()
+    };
+    crate::imports::run(app, paths, ball, target).await
 }
 #[tauri::command]
-pub fn resolve_external_drop(app: AppHandle, id: u64, category_id: Option<String>) {
+pub fn resolve_external_drop(app: AppHandle, id: u64, target: Option<sticker_core::ImportTarget>) {
     app.state::<crate::staging::ExternalDropTargets>()
-        .resolve(id, category_id);
+        .resolve(id, target);
 }
 #[tauri::command]
 pub fn import_status(app: AppHandle) -> crate::imports::ImportStatus {

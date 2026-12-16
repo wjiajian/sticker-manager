@@ -2,11 +2,14 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "../../components/Button";
 import { CategoryDot } from "../../components/CategoryDot";
-import { ipc, type Category, type ImportCategoryConflict } from "../../lib/ipc";
+import { reportTargetName } from "../../lib/importTarget";
+import { ipc, type ImportCategoryConflict, type ImportReportTarget } from "../../lib/ipc";
 import { StickerImage } from "./StickerImage";
 
 export interface CategoryConflictPrompt {
-  targetCategory: Category;
+  id: number;
+  kind: "conflict";
+  target: ImportReportTarget;
   conflicts: ImportCategoryConflict[];
 }
 
@@ -23,6 +26,8 @@ export function ImportCategoryConflictDialog({
   const [moving, setMoving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const working = useRef(false);
+  const targetName = reportTargetName(prompt.target);
+  const targetCategoryId = prompt.target.kind === "category" ? prompt.target.category.id : null;
 
   useEffect(() => {
     const element = dialog.current!;
@@ -38,7 +43,7 @@ export function ImportCategoryConflictDialog({
     try {
       await ipc.setStickersCategory(
         prompt.conflicts.map((item) => item.stickerId),
-        prompt.targetCategory.id,
+        targetCategoryId,
       );
       await client.invalidateQueries({ queryKey: ["library"] });
       onClose();
@@ -66,7 +71,7 @@ export function ImportCategoryConflictDialog({
             有 {prompt.conflicts.length} 张表情已在其他分类中
           </h2>
           <p className="text-xs text-ink-secondary">
-            以下重复导入的表情原本已在其他分类中，暂未更改它们的分类。你可以保留原分类，或将它们移到「{prompt.targetCategory.name}」。
+            以下重复导入的表情原本已在其他分类中，暂未更改它们的分类。你可以保留原分类，或将它们移到「{targetName}」。
           </p>
         </div>
 
@@ -98,7 +103,7 @@ export function ImportCategoryConflictDialog({
         <div className="flex justify-end gap-2">
           <Button disabled={moving} onClick={onClose}>保留原分类</Button>
           <Button variant="primary" disabled={moving} onClick={() => { void moveAll(); }}>
-            {moving ? "正在移动…" : `移到「${prompt.targetCategory.name}」`}
+            {moving ? "正在移动…" : `移到「${targetName}」`}
           </Button>
         </div>
       </div>

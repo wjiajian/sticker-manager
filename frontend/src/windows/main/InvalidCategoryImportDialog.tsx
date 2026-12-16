@@ -3,7 +3,10 @@ import { Button } from "../../components/Button";
 import type { RejectedCategoryImport } from "../../lib/ipc";
 
 export interface InvalidCategoryImportPrompt {
-  targetCategoryName: string;
+  id: number;
+  kind: "invalid";
+  targetName: string;
+  isUncategorized: boolean;
   items: RejectedCategoryImport[];
 }
 
@@ -26,6 +29,14 @@ export function InvalidCategoryImportDialog({
   }, []);
 
   const folderButtonOnly = prompt.items.length === 0;
+  const heading = prompt.isUncategorized
+    ? `无法导入到「${prompt.targetName}」`
+    : `无法导入到分类「${prompt.targetName}」`;
+  const description = folderButtonOnly
+    ? "导入文件夹会自动按文件夹名创建分类，不支持在分类视图中直接导入文件夹。请切换到「全部表情」后再导入。"
+    : onSwitchToAll
+      ? "文件夹和包含子目录的压缩包会按目录名自动分类，不支持直接导入到指定分类或「未分类」。请切换到「全部表情」后再导入。"
+      : "文件夹和包含子目录的压缩包会按目录名自动分类，不支持直接导入到指定分类或「未分类」。请拖放到主内容区或使用顶部导入按钮。";
 
   return (
     <dialog
@@ -39,14 +50,8 @@ export function InvalidCategoryImportDialog({
     >
       <div className="flex flex-col gap-4">
         <div className="flex flex-col gap-1">
-          <h2 id={titleId} className="text-lg font-semibold">
-            无法导入到分类「{prompt.targetCategoryName}」
-          </h2>
-          <p className="text-xs text-ink-secondary">
-            {folderButtonOnly
-              ? "导入文件夹会自动按文件夹名创建分类，不支持在分类视图中直接导入文件夹。请切换到「全部表情」或「未分类」后再导入。"
-              : "文件夹和包含子目录的压缩包会按目录名自动分类，不支持直接导入到指定分类。请切换到「全部表情」或「未分类」后再导入。"}
-          </p>
+          <h2 id={titleId} className="text-lg font-semibold">{heading}</h2>
+          <p className="text-xs text-ink-secondary">{description}</p>
         </div>
 
         {prompt.items.length > 0 && (

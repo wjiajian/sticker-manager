@@ -190,11 +190,11 @@ fn existing_complete_sticker_skips_decoding_but_a_purge_before_commit_still_gets
         fn commit(
             &mut self,
             prepared: Prepared,
-            target_category_id: Option<&str>,
+            target: CommitTarget<'_>,
             report: &mut ImportReport,
         ) -> Result<()> {
             assert!(prepared.thumbnail.is_none());
-            self.0.commit_import(prepared, target_category_id, report)
+            self.0.commit_import(prepared, target, report)
         }
     }
     let dir = tempfile::tempdir().unwrap();
@@ -223,11 +223,11 @@ fn existing_complete_sticker_skips_decoding_but_a_purge_before_commit_still_gets
         fn commit(
             &mut self,
             prepared: Prepared,
-            target_category_id: Option<&str>,
+            target: CommitTarget<'_>,
             report: &mut ImportReport,
         ) -> Result<()> {
             self.1 += usize::from(prepared.thumbnail.is_some());
-            self.0.commit_import(prepared, target_category_id, report)
+            self.0.commit_import(prepared, target, report)
         }
     }
     let mut store = Counting(&mut library, 0);
@@ -706,7 +706,7 @@ fn target_category_assigns_new_and_uncategorized_and_reports_conflicts() {
         .unwrap();
 
     let report = library
-        .import_paths_into_category(
+        .import_paths_with_target(
             &[
                 fresh,
                 uncat,
@@ -716,11 +716,18 @@ fn target_category_assigns_new_and_uncategorized_and_reports_conflicts() {
                 other_cat_copy,
                 deleted_other,
             ],
-            Some(&cat_a.id),
+            &ImportTarget::Category {
+                id: cat_a.id.clone(),
+            },
         )
         .unwrap();
 
-    assert_eq!(report.target_category.as_ref(), Some(&cat_a));
+    assert_eq!(
+        report.target,
+        Some(ImportReportTarget::Category {
+            category: cat_a.clone(),
+        })
+    );
     assert!(report.rejected_for_category.is_empty());
     assert_eq!(report.added, 1);
     assert_eq!(report.existing, 6);
@@ -776,19 +783,31 @@ fn target_category_rejects_folders_and_nested_zips_but_allows_flat_zips() {
     let loose = dir.path().join("散图.png");
     png_file(&loose, [10, 20, 30, 255]);
     assert!(matches!(
-        library.import_paths_into_category(std::slice::from_ref(&loose), Some("missing")),
+        library.import_paths_with_target(
+            std::slice::from_ref(&loose),
+            &ImportTarget::Category {
+                id: "missing".into(),
+            },
+        ),
         Err(Error::CategoryUnavailable)
     ));
+
+    let target_cat = ImportTarget::Category { id: cat.id.clone() };
 
     // 文件夹 + 散图混合：整批拒绝，不写入任何图片
     let folder = dir.path().join("表情目录");
     fs::create_dir_all(&folder).unwrap();
     png_file(&folder.join("a.png"), [11, 22, 33, 255]);
     let folder_report = library
-        .import_paths_into_category(&[loose.clone(), folder], Some(&cat.id))
+        .import_paths_with_target(&[loose.clone(), folder.clone()], &target_cat)
         .unwrap();
     assert_eq!(folder_report.added, 0);
-    assert_eq!(folder_report.target_category.as_ref(), Some(&cat));
+    assert_eq!(
+        folder_report.target,
+        Some(ImportReportTarget::Category {
+            category: cat.clone(),
+        })
+    );
     assert_eq!(
         folder_report.rejected_for_category,
         vec![RejectedCategoryImport {
@@ -798,12 +817,24 @@ fn target_category_rejects_folders_and_nested_zips_but_allows_flat_zips() {
     );
     assert_eq!(library.overview().unwrap().all, 0);
 
-    // 含子目录的 zip：拒绝
+    // 显式「未分类」目标也拒绝文件夹，不按文件夹名建分类
+    let uncat_folder_report = library
+        .import_paths_with_target(&[folder], &ImportTarget::Uncategorized)
+        .unwrap();
+    assert_eq!(uncat_folder_report.added, 0);
+    assert_eq!(
+        uncat_folder_report.target,
+        Some(ImportReportTarget::Uncategorized)
+    );
+    assert_eq!(uncat_folder_report.rejected_for_category.len(), 1);
+    assert_eq!(library.categories().unwrap().len(), 1);
+
+    // 含子目录图片的 zip：拒绝
     let bytes = fs::read(&loose).unwrap();
     let nested_zip = dir.path().join("带目录.zip");
     make_zip(&nested_zip, &[("子分类/a.png", &bytes)]);
     let nested_report = library
-        .import_paths_into_category(&[nested_zip], Some(&cat.id))
+        .import_paths_with_target(&[nested_zip], &target_cat)
         .unwrap();
     assert_eq!(nested_report.added, 0);
     assert_eq!(
@@ -815,18 +846,19 @@ fn target_category_rejects_folders_and_nested_zips_but_allows_flat_zips() {
     );
     assert_eq!(library.overview().unwrap().all, 0);
 
-    // 扁平 zip（即使带 __MACOSX 和隐藏文件）：允许并归入目标分类
+    // 扁平 zip（即使带 __MACOSX、隐藏文件和子目录里的非图片说明文件）：允许并归入目标分类
     let flat_zip = dir.path().join("扁平包.zip");
     make_zip(
         &flat_zip,
         &[
             ("a.png", &bytes),
+            ("docs/LICENSE.txt", b"mit"),
             ("__MACOSX/._a.png", b"junk"),
             (".DS_Store", b"junk"),
         ],
     );
     let flat_report = library
-        .import_paths_into_category(&[flat_zip], Some(&cat.id))
+        .import_paths_with_target(&[flat_zip], &target_cat)
         .unwrap();
     assert!(flat_report.rejected_for_category.is_empty());
     assert_eq!(flat_report.added, 1);
@@ -835,4 +867,33 @@ fn target_category_rejects_folders_and_nested_zips_but_allows_flat_zips() {
         .unwrap();
     assert_eq!(stickers.len(), 1);
     assert_eq!(stickers[0].name, "a");
+
+    // 显式「未分类」目标遇到已在分类中的重复图：保留原分类并记录冲突
+    let uncat_conflict = library
+        .import_paths_with_target(std::slice::from_ref(&loose), &ImportTarget::Uncategorized)
+        .unwrap();
+    assert_eq!(uncat_conflict.existing, 1);
+    assert_eq!(uncat_conflict.category_conflicts.len(), 1);
+    assert_eq!(uncat_conflict.category_conflicts[0].current_category, cat);
+    assert_eq!(
+        library
+            .sticker(&stickers[0].id)
+            .unwrap()
+            .category
+            .map(|c| c.id),
+        Some(cat.id.clone())
+    );
+
+    // 预检阶段遇到取消信号时直接返回 cancelled
+    let root = library.root.clone();
+    let cancelled_report = run(
+        &root,
+        &[loose],
+        Some(ImportReportTarget::Uncategorized),
+        &|| true,
+        &mut |_| {},
+        &mut library,
+    );
+    assert!(cancelled_report.cancelled);
+    assert!(cancelled_report.rejected_for_category.is_empty());
 }

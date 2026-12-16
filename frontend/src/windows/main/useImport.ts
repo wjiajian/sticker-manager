@@ -4,7 +4,14 @@ import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { DragDropPosition } from "../../lib/dragDropPosition";
-import { activeCategoryId, dragPromptLabel, resolveDropTarget, targetCategoryIdFor } from "../../lib/importTarget";
+import {
+  activeCategoryId,
+  dragPromptLabel,
+  importTargetFor,
+  reportTargetName,
+  resolveDropTarget,
+  sameDropTarget,
+} from "../../lib/importTarget";
 import { ipc, type ImportStatus, type ExternalDropEvent } from "../../lib/ipc";
 import { isEditableTarget, isPasteShortcut } from "../../lib/pasteShortcut";
 import { platform } from "../../lib/platform";
@@ -15,15 +22,30 @@ import type { CategoryConflictPrompt } from "./ImportCategoryConflictDialog";
 import type { InvalidCategoryImportPrompt } from "./InvalidCategoryImportDialog";
 import { scrollStickerSidebar, stickerDropTargetAt } from "./stickerDrop";
 
+export type ImportPrompt = CategoryConflictPrompt | InvalidCategoryImportPrompt;
+
+function hasOpenDialog() {
+  return !!document.querySelector("dialog[open]");
+}
+
 export function useImport(claimDragDrop: (event: DragDropEvent) => boolean) {
   const { mutate, error, reset } = useImportStickers();
   const categories = useCategories().data;
   const view = useUiStore((s) => s.view);
   const searchQuery = useUiStore((s) => s.searchQuery);
   const [status, setStatus] = useState<ImportStatus | null>(null);
-  const [conflictPrompt, setConflictPrompt] = useState<CategoryConflictPrompt | null>(null);
-  const [invalidPrompt, setInvalidPrompt] = useState<InvalidCategoryImportPrompt | null>(null);
+  const [prompts, setPrompts] = useState<ImportPrompt[]>([]);
+  const nextPromptId = useRef(1);
   const handledBatch = useRef(0);
+
+  const enqueuePrompt = useCallback((prompt: Omit<CategoryConflictPrompt, "id"> | Omit<InvalidCategoryImportPrompt, "id">) => {
+    const id = nextPromptId.current++;
+    setPrompts((current) => [...current, { ...prompt, id } as ImportPrompt]);
+  }, []);
+
+  const dismissPrompt = useCallback((id: number) => {
+    setPrompts((current) => current.filter((prompt) => prompt.id !== id));
+  }, []);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -40,14 +62,17 @@ export function useImport(claimDragDrop: (event: DragDropEvent) => boolean) {
       }
       if (!payload.running && payload.report && payload.batch > handledBatch.current) {
         handledBatch.current = payload.batch;
-        if (payload.report.rejectedForCategory.length > 0) {
-          setInvalidPrompt({
-            targetCategoryName: payload.report.targetCategory?.name ?? "当前分类",
+        if (payload.report.rejectedForCategory.length > 0 && payload.report.target) {
+          enqueuePrompt({
+            kind: "invalid",
+            targetName: reportTargetName(payload.report.target),
+            isUncategorized: payload.report.target.kind === "uncategorized",
             items: payload.report.rejectedForCategory,
           });
-        } else if (payload.report.categoryConflicts.length > 0 && payload.report.targetCategory) {
-          setConflictPrompt({
-            targetCategory: payload.report.targetCategory,
+        } else if (payload.report.categoryConflicts.length > 0 && payload.report.target) {
+          enqueuePrompt({
+            kind: "conflict",
+            target: payload.report.target,
             conflicts: payload.report.categoryConflicts,
           });
         }
@@ -63,7 +88,7 @@ export function useImport(claimDragDrop: (event: DragDropEvent) => boolean) {
       })
       .catch((reason: unknown) => { if (!disposed) setDialogError(String(reason)); });
     return () => { disposed = true; void listening.then((cleanup) => cleanup(), () => {}); };
-  }, [reset]);
+  }, [reset, enqueuePrompt]);
 
   const [choosing, setChoosing] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -78,19 +103,19 @@ export function useImport(claimDragDrop: (event: DragDropEvent) => boolean) {
 
   const updateExternalHover = useCallback((position?: DragDropPosition | null) => {
     if (!position) {
-      setHoveredTarget(null);
+      setHoveredTarget((prev) => (prev === null ? prev : null));
       if (useStickerDragStore.getState().mode === "external") useStickerDragStore.getState().clear();
       return;
     }
     scrollStickerSidebar(position);
     const hit = stickerDropTargetAt(position);
-    setHoveredTarget(hit);
+    setHoveredTarget((prev) => (sameDropTarget(prev, hit) ? prev : hit));
     useStickerDragStore.getState().set(hit, 0, "external");
   }, []);
 
   const clearExternalHover = useCallback(() => {
     setDragging(false);
-    setHoveredTarget(null);
+    setHoveredTarget((prev) => (prev === null ? prev : null));
     if (useStickerDragStore.getState().mode === "external") useStickerDragStore.getState().clear();
   }, []);
 
@@ -108,6 +133,10 @@ export function useImport(claimDragDrop: (event: DragDropEvent) => boolean) {
         clearExternalHover();
         return;
       }
+      if (hasOpenDialog()) {
+        clearExternalHover();
+        return;
+      }
       if (payload.type === "enter" || payload.type === "over") {
         setDragging(true);
         updateExternalHover(payload.position);
@@ -120,7 +149,7 @@ export function useImport(claimDragDrop: (event: DragDropEvent) => boolean) {
         if (payload.paths.length > 0) {
           setNotice(null);
           setDialogError(null);
-          mutate({ paths: payload.paths, categoryId: targetCategoryIdFor(target) });
+          mutate({ paths: payload.paths, target: importTargetFor(target) });
         }
       }
     }).then((cleanup) => {
@@ -147,20 +176,27 @@ export function useImport(claimDragDrop: (event: DragDropEvent) => boolean) {
     const listening = listen<ExternalDropEvent>("external-drop", ({ payload }) => {
       if (disposed) return;
       if (payload.type === "enter") {
+        if (hasOpenDialog()) { clearExternalHover(); return; }
         setDragging(true);
         setNotice(null);
         setDialogError(null);
         updateExternalHover(payload.position);
       } else if (payload.type === "over") {
+        if (hasOpenDialog()) { clearExternalHover(); return; }
         setDragging(true);
         updateExternalHover(payload.position);
       } else if (payload.type === "leave") {
         clearExternalHover();
       } else if (payload.type === "drop") {
+        if (hasOpenDialog()) {
+          clearExternalHover();
+          void ipc.resolveExternalDrop(payload.id, null).catch(() => {});
+          return;
+        }
         const ui = useUiStore.getState();
         const target = resolveDropTarget(stickerDropTargetAt(payload.position), ui.view, ui.searchQuery);
         clearExternalHover();
-        void ipc.resolveExternalDrop(payload.id, targetCategoryIdFor(target)).catch(() => {});
+        void ipc.resolveExternalDrop(payload.id, importTargetFor(target)).catch(() => {});
       } else if (payload.type === "receiving") {
         setReceivingCount((count) => count + 1);
         clearExternalHover();
@@ -191,7 +227,8 @@ export function useImport(claimDragDrop: (event: DragDropEvent) => boolean) {
     try {
       const ui = useUiStore.getState();
       const categoryId = activeCategoryId(ui.view, ui.searchQuery);
-      const result = await ipc.importClipboard(categoryId);
+      const target = categoryId ? { kind: "category" as const, id: categoryId } : { kind: "default" as const };
+      const result = await ipc.importClipboard(target);
       if (result.kind === "empty") setNotice(result.message);
     } catch (reason) {
       setDialogError(String(reason));
@@ -204,7 +241,7 @@ export function useImport(claimDragDrop: (event: DragDropEvent) => boolean) {
   useEffect(() => {
     if (!isTauri()) return;
     function onKeyDown(event: KeyboardEvent) {
-      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || document.querySelector("dialog[open]") || isEditableTarget(event.target) || !isPasteShortcut(event, platform)) return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || hasOpenDialog() || isEditableTarget(event.target) || !isPasteShortcut(event, platform)) return;
       event.preventDefault();
       if (!event.repeat) void paste();
     }
@@ -216,8 +253,8 @@ export function useImport(claimDragDrop: (event: DragDropEvent) => boolean) {
     const ui = useUiStore.getState();
     const categoryId = activeCategoryId(ui.view, ui.searchQuery);
     if (directory && categoryId) {
-      const targetCategoryName = categories?.find((category) => category.id === categoryId)?.name ?? "当前分类";
-      setInvalidPrompt({ targetCategoryName, items: [] });
+      const targetName = categories?.find((category) => category.id === categoryId)?.name ?? "当前分类";
+      enqueuePrompt({ kind: "invalid", targetName, isUncategorized: false, items: [] });
       return;
     }
     setChoosing(true);
@@ -230,7 +267,10 @@ export function useImport(claimDragDrop: (event: DragDropEvent) => boolean) {
         directory,
         filters: directory ? undefined : [{ name: "表情", extensions: ["png", "jpg", "jpeg", "webp", "gif", "apng", "zip"] }],
       });
-      if (paths && paths.length > 0) mutate({ paths, categoryId });
+      if (paths && paths.length > 0) {
+        const target = categoryId ? { kind: "category" as const, id: categoryId } : { kind: "default" as const };
+        mutate({ paths, target });
+      }
     } catch (reason) {
       setDialogError(`无法打开选择框：${String(reason)}`);
     } finally {
@@ -246,10 +286,8 @@ export function useImport(claimDragDrop: (event: DragDropEvent) => boolean) {
     dragging,
     busy,
     status,
-    conflictPrompt,
-    dismissConflictPrompt: () => setConflictPrompt(null),
-    invalidPrompt,
-    dismissInvalidPrompt: () => setInvalidPrompt(null),
+    activePrompt: prompts[0] ?? null,
+    dismissPrompt,
     error: dialogError ?? (error ? String(error) : null),
     clearError: () => { setDialogError(null); reset(); },
     message: [

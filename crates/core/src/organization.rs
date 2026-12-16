@@ -338,7 +338,7 @@ fn validate_color(color: &str) -> Result<&'static str> {
         .ok_or(Error::InvalidCategoryColor)
 }
 
-fn require_category(conn: &Connection, id: &str) -> Result<()> {
+pub(crate) fn require_category(conn: &Connection, id: &str) -> Result<()> {
     if !conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM categories WHERE id = ?1)",
         [id],

@@ -1,5 +1,11 @@
-import type { CategorySummary, LibraryView } from "./ipc";
+import type { CategorySummary, ImportReportTarget, ImportTarget, LibraryView } from "./ipc";
 import type { StickerDropTarget } from "../stores/stickerDrag";
+
+export function sameDropTarget(a: StickerDropTarget | null, b: StickerDropTarget | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.kind !== b.kind) return false;
+  return a.kind === "uncategorized" || (b.kind === "category" && a.id === b.id);
+}
 
 /** 搜索期间展示的是全库结果，不沿用底层视图的分类。 */
 export function activeCategoryId(view: LibraryView, searchQuery: string): string | null {
@@ -18,8 +24,13 @@ export function resolveDropTarget(
   return categoryId ? { kind: "category", id: categoryId } : null;
 }
 
-export function targetCategoryIdFor(target: StickerDropTarget | null): string | null {
-  return target?.kind === "category" ? target.id : null;
+export function importTargetFor(target: StickerDropTarget | null): ImportTarget {
+  if (!target) return { kind: "default" };
+  return target.kind === "category" ? { kind: "category", id: target.id } : { kind: "uncategorized" };
+}
+
+export function reportTargetName(target: ImportReportTarget): string {
+  return target.kind === "category" ? target.category.name : "未分类";
 }
 
 export function dragPromptLabel(
