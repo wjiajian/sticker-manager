@@ -4,6 +4,7 @@ import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { DragDropPosition } from "../../lib/dragDropPosition";
+import type { DragDropRoute } from "../../lib/exportPath";
 import {
   activeCategoryId,
   dragPromptLabel,
@@ -28,7 +29,7 @@ function hasOpenDialog() {
   return !!document.querySelector("dialog[open]");
 }
 
-export function useImport(claimDragDrop: (event: DragDropEvent) => boolean) {
+export function useImport(claimDragDrop: (event: DragDropEvent) => DragDropRoute) {
   const { mutate, error, reset } = useImportStickers();
   const categories = useCategories().data;
   const view = useUiStore((s) => s.view);
@@ -129,11 +130,13 @@ export function useImport(claimDragDrop: (event: DragDropEvent) => boolean) {
     let unlisten: UnlistenFn | undefined;
     getCurrentWebview().onDragDropEvent(({ payload }) => {
       if (disposed) return;
-      if (claimDragDrop(payload)) {
-        clearExternalHover();
+      const route = claimDragDrop(payload);
+      if (route === "ignore") {
+        // 带副本路径的 enter 把会话切回内部，清掉之前外部拖入留下的提示和高亮。
+        if (payload.type === "enter") clearExternalHover();
         return;
       }
-      if (hasOpenDialog()) {
+      if (route === "internal" || hasOpenDialog()) {
         clearExternalHover();
         return;
       }
@@ -284,6 +287,7 @@ export function useImport(claimDragDrop: (event: DragDropEvent) => boolean) {
     choose,
     paste,
     dragging,
+    dragPrompt: dragging ? dragPromptLabel(effectiveDragTarget, categories) : null,
     busy,
     status,
     activePrompt: prompts[0] ?? null,
@@ -291,7 +295,6 @@ export function useImport(claimDragDrop: (event: DragDropEvent) => boolean) {
     error: dialogError ?? (error ? String(error) : null),
     clearError: () => { setDialogError(null); reset(); },
     message: [
-      dragging ? dragPromptLabel(effectiveDragTarget, categories) : "",
       receiving ? "正在接收拖入的图片…" : "",
       pasting ? "正在读取剪贴板…" : "",
       notice,

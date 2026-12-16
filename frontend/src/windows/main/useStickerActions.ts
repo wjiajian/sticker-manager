@@ -4,7 +4,7 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ipc, type CategorySummary, type Sticker } from "../../lib/ipc";
 import { platform } from "../../lib/platform";
-import { sameExport } from "../../lib/exportPath";
+import { routeDragDrop, type DragSession } from "../../lib/exportPath";
 import { startFileDrag } from "../../lib/startFileDrag";
 import { useSticker } from "../../lib/queries";
 import { useUiStore } from "../../stores/ui";
@@ -30,16 +30,16 @@ function groupByPreviousCategory(stickers: Sticker[]) {
 export type StickerActions = ReturnType<typeof useStickerActions>;
 
 /** 正在拖出、或者松手后还在等放下事件的表情副本。 */
-interface Outgoing {
-  path: string;
+interface Outgoing extends DragSession {
   targets: Sticker[];
-  ended: boolean;
   droppedHere: boolean;
   settle?: () => void;
 }
 
 /** 操作结果与撤销入口的显示时长。 */
 const UNDO_MS = 10_000;
+/** 系统拖拽结束后，webview 还可能收到排队的拖放事件，会话要再保留这么久。 */
+const LATE_DRAG_EVENT_MS = 1000;
 
 export function useStickerActions(stickers: Sticker[]) {
   const client = useQueryClient();
@@ -108,12 +108,11 @@ export function useStickerActions(stickers: Sticker[]) {
     }
   }, [client, selectSticker, showFeedback]);
 
-  /** 拖放事件属于拖出的表情时返回 true，调用方不应再把它当成导入。 */
+  /** 处理拖回本窗口的表情，只有外部事件才交给导入。 */
   const claimDragDrop = useCallback((event: DragDropEvent) => {
     const current = outgoing.current;
-    if (!current) return false;
-    // 拖拽进行中只可能是它自己；松手后用户可能已经在拖入别的文件，只认带着这份副本路径的事件。
-    if (current.ended && !("paths" in event && event.paths.some((path) => sameExport(path, current.path)))) return false;
+    const route = routeDragDrop(current, event);
+    if (!current || route !== "internal") return route;
     const dragStore = useStickerDragStore.getState();
     if (event.type === "leave") dragStore.clear();
     else if (event.type === "drop") {
@@ -129,7 +128,7 @@ export function useStickerActions(stickers: Sticker[]) {
       scrollStickerSidebar(event.position);
       dragStore.set(stickerDropTargetAt(event.position), current.targets.length);
     }
-    return true;
+    return route;
   }, [categorizeDropped]);
 
   const perform = useCallback(async (operation: () => Promise<void>, changesLibrary = true) => {
@@ -270,7 +269,7 @@ export function useStickerActions(stickers: Sticker[]) {
       const file = await ipc.prepareStickerDrag(sticker.id, window.devicePixelRatio);
       // 准备大文件时用户可能已经松开鼠标，此时不再发起系统拖拽。
       if (!isPressed()) return;
-      const current: Outgoing = { path: file.path, targets: targetsFor(sticker), ended: false, droppedHere: false };
+      const current: Outgoing = { path: file.path, targets: targetsFor(sticker), owner: "internal", ended: false, droppedHere: false };
       outgoing.current = current;
       let dropped = false;
       try {
@@ -278,7 +277,9 @@ export function useStickerActions(stickers: Sticker[]) {
       } finally {
         useStickerDragStore.getState().clear();
         current.ended = true;
-        if (!dropped || current.droppedHere) release(current);
+        if (current.droppedHere) release(current);
+        // 取消或拖到不接收的地方：不会再有放下事件，但迟到的悬停事件仍要被会话认领，不能当成外部拖入。
+        else if (!dropped) setTimeout(() => release(current), LATE_DRAG_EVENT_MS);
       }
       // 等待放在 perform 之外，不挡住紧接着的下一次拖出或复制。
       if (dropped && !current.droppedHere) void settleDrop(sticker.id, current);
@@ -289,7 +290,7 @@ export function useStickerActions(stickers: Sticker[]) {
   async function settleDrop(id: string, current: Outgoing) {
     await new Promise<void>((resolve) => {
       current.settle = resolve;
-      setTimeout(resolve, 1000);
+      setTimeout(resolve, LATE_DRAG_EVENT_MS);
     });
     release(current);
     if (current.droppedHere) return;

@@ -110,12 +110,20 @@ export function App() {
         />
       )}
       <TitleBar busy={busy} onChoose={choose} onPaste={importing.paste} sync={sync.data} onSync={(button) => openSync(button)} />
+      {/* 中栏底部的悬浮提示：撤销条和拖入提示都不占布局，避免侧栏在拖拽中移动。 */}
+      <div className="pointer-events-none fixed right-66 bottom-6 left-54 z-50 flex flex-col items-center px-4">
+        <UndoBar actions={actions} />
+        <div role="status" aria-atomic="true" className="flex max-w-full justify-center">
+          {importing.dragPrompt && <p className="mt-2 max-w-full rounded-card border border-line bg-surface px-4 py-2 text-center wrap-anywhere text-ink shadow-(--shadow-preview)">
+            {importing.dragPrompt}
+          </p>}
+        </div>
+      </div>
       {status && <div role="status" aria-atomic="true" className="max-h-24 shrink-0 overflow-y-auto whitespace-pre-line text-ink-secondary">
         <p className="px-6 py-2">{status}</p>
       </div>}
       <ImportBar key={importing.status?.batch ?? 0} status={importing.status} error={importing.error} clearError={importing.clearError} />
       <ExportBar key={exportBatch} />
-      <UndoBar actions={actions} />
       <UpdateBar status={update.status} onShow={update.showDialog} />
       {anchor && sync.data?.target && !preferences.open && <SyncDetails status={sync.data} anchor={anchor.button} above={anchor.above} onClose={closeSync} onSettings={() => { closeSync(); preferences.show("sync"); }} />}
       <div className="flex min-h-0 flex-1">
