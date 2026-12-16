@@ -14,6 +14,42 @@ pub(super) fn open(path: &Path) -> std::result::Result<ZipArchive<File>, String>
     ZipArchive::new(file).map_err(|e| format!("压缩包损坏或无法读取：{e}"))
 }
 
+/// 压缩包内只要有在条目限制内、非隐藏且位于子目录中的可导入图片条目，就认为带有目录结构。
+pub(super) fn has_subdirectories(path: &Path, cancelled: &dyn Fn() -> bool) -> bool {
+    let Ok(zip) = open(path) else {
+        return false;
+    };
+    let limit = zip.len().min(ENTRY_COUNT_LIMIT);
+    for index in 0..limit {
+        if cancelled() {
+            return false;
+        }
+        let Ok(entry) = zip.by_index_data(index) else {
+            continue;
+        };
+        let name = entry_name(&entry);
+        if ignored(&entry, &name) || entry.is_symlink() || is_zip(Path::new(&name)) {
+            continue;
+        }
+        let parts: Vec<&str> = name.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.len() > 1 && is_potential_image(Path::new(&name)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 预检时不解压文件内容：没有扩展名或扩展名属于支持的图片格式才视为潜在图片，避免因附带说明文件误拒。
+fn is_potential_image(path: &Path) -> bool {
+    match path.extension().and_then(OsStr::to_str) {
+        None => true,
+        Some(ext) => matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "apng"
+        ),
+    }
+}
+
 fn filename(raw: &[u8], utf8: bool, fallback: impl FnOnce() -> String) -> String {
     if let Ok(s) = std::str::from_utf8(raw) {
         return s.into();
@@ -84,6 +120,7 @@ pub(super) fn import(
     root: &Path,
     path: &Path,
     count: usize,
+    target: CommitTarget<'_>,
     report: &mut ImportReport,
     state: &mut ImportProgress,
     cancelled: &dyn Fn() -> bool,
@@ -91,7 +128,7 @@ pub(super) fn import(
     store: &mut dyn Store,
 ) {
     import_with_limits(
-        root, path, count, report, state, cancelled, progress, store, LIMITS,
+        root, path, count, target, report, state, cancelled, progress, store, LIMITS,
     );
 }
 
@@ -100,6 +137,7 @@ fn import_with_limits(
     root: &Path,
     path: &Path,
     count: usize,
+    target: CommitTarget<'_>,
     report: &mut ImportReport,
     state: &mut ImportProgress,
     cancelled: &dyn Fn() -> bool,
@@ -212,6 +250,7 @@ fn import_with_limits(
                 file.path(),
                 &stem,
                 folder.as_deref(),
+                target,
                 &display,
                 report,
                 store,
@@ -316,6 +355,7 @@ mod tests {
                 &root,
                 &zip,
                 5,
+                CommitTarget::Default,
                 &mut report,
                 &mut progress,
                 &|| false,

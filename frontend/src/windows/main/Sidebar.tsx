@@ -25,10 +25,13 @@ export function Sidebar({ onPreferences, onSync, sync }: { onPreferences: () => 
   const menus = useCategoryMenu(setRename);
 
   const reorder = useCategoryReorder(list, !!rename || menus.busy || isPending || !!error);
-  const { target, count } = useStickerDragStore();
+  const { target, count, mode } = useStickerDragStore();
   const highlight = "bg-hover ring-2 ring-inset ring-accent";
 
   function badge(hovered: boolean, value?: number) {
+    if (hovered && mode === "external") {
+      return <span className="shrink-0 text-xs font-semibold text-accent">导入到此</span>;
+    }
     return hovered && count > 1
       ? <span className="shrink-0 text-xs font-semibold text-accent">移入 {count} 张</span>
       : <span className="shrink-0 text-xs font-normal text-ink-secondary">{value}</span>;

@@ -29,7 +29,7 @@ export function EmptyLibrary({ view, label, all, sync, busy, onChoose, onSyncSet
     {shortcutLabel && <p className="text-xs text-ink-secondary">导入后按 {shortcutLabel} 打开表情面板取用</p>}
   </div>;
 
-  const [title, note] = typeof view === "object" ? [`“${label ?? "分类"}”下还没有表情`, "选中表情后，在详情栏设置为这个分类"]
+  const [title, note] = typeof view === "object" ? [`“${label ?? "分类"}”下还没有表情`, "拖入图片、点击右上角导入，或在详情栏将已有表情设为这个分类"]
     : view === "uncategorized" ? all === 0 ? ["还没有表情", "导入的表情会先出现在这里"] : ["所有表情都已分类", null]
     : view === "favorites" ? ["还没有收藏的表情", "在右侧详情栏点星标收藏"]
     : view === "recent" ? ["还没有用过表情", "复制或拖出表情后会出现在这里"]

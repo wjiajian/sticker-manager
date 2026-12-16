@@ -67,18 +67,50 @@ export interface ImportFailure {
   count: number;
 }
 
+export type RejectedCategoryImportKind = "folder" | "archiveWithFolders";
+
+export interface RejectedCategoryImport {
+  name: string;
+  kind: RejectedCategoryImportKind;
+}
+
+export interface ImportCategoryConflict {
+  stickerId: string;
+  name: string;
+  thumbnailPath: string;
+  currentCategory: Category;
+}
+
+export type ImportTarget =
+  | { kind: "default" }
+  | { kind: "category"; id: string }
+  | { kind: "uncategorized" };
+
+export type ImportReportTarget =
+  | { kind: "category"; category: Category }
+  | { kind: "uncategorized" };
+
 export interface ImportReport {
   added: number;
   existing: number;
   restored: number;
+  categorizedExisting: number;
   skipped: number;
   failures: ImportFailure[];
   stickerIds: string[];
   cancelled: boolean;
+  target: ImportReportTarget | null;
+  categoryConflicts: ImportCategoryConflict[];
+  rejectedForCategory: RejectedCategoryImport[];
 }
 
 export type ClipboardImport = { kind: "imported"; report: ImportReport } | { kind: "empty"; message: string };
-export type ExternalDropEvent = { type: "enter" | "leave" | "receiving" | "receivingDone" } | { type: "rejected" | "failed"; message: string };
+export type ExternalDropEvent =
+  | { type: "enter"; position?: { x: number; y: number } | null }
+  | { type: "over"; position: { x: number; y: number } }
+  | { type: "drop"; id: number; position: { x: number; y: number } }
+  | { type: "leave" | "receiving" | "receivingDone" }
+  | { type: "rejected" | "failed"; message: string };
 export interface ImportStatus { batch: number; running: boolean; progress: { processed: number; total: number }; report: ImportReport | null; error: string | null }
 export interface RemoteDevice { id: string; name: string; platform: string; lastSyncAt: number; received: Record<string, number> }
 export interface StickerSyncInfo { waitingUpload: boolean; deviceCount: number | null }
@@ -101,7 +133,7 @@ export const ipc = {
   hidePreview: () => invoke<void>("hide_preview"),
   previewSession: () => invoke<PreviewRequest | null>("preview_session"),
   previewReady: (requestId: number, cardHeight: number) => invoke<boolean>("preview_ready", { requestId, cardHeight }),
-  importClipboard: () => invoke<ClipboardImport>("import_clipboard"),
+  importClipboard: (target: ImportTarget = { kind: "default" }) => invoke<ClipboardImport>("import_clipboard", { target }),
   importStatus: () => invoke<ImportStatus>("import_status"),
   cancelImport: () => invoke<void>("cancel_import"),
   setStickersCategory: (ids: string[], categoryId: string | null) => invoke<number>("set_stickers_category", { ids, categoryId }),
@@ -184,7 +216,8 @@ export const ipc = {
   setStickerCategory: (stickerId: string, categoryId: string | null) => invoke<void>("set_sticker_category", { stickerId, categoryId }),
   setStickerName: (id: string, name: string) => invoke<void>("set_sticker_name", { id, name }),
   setStickerCaption: (id: string, caption: string) => invoke<void>("set_sticker_caption", { id, caption }),
-  importStickers: (paths: string[]) => invoke<ImportReport>("import_stickers", { paths }),
+  importStickers: (paths: string[], target: ImportTarget = { kind: "default" }) => invoke<ImportReport>("import_stickers", { paths, target }),
+  resolveExternalDrop: (id: number, target: ImportTarget | null) => invoke<void>("resolve_external_drop", { id, target }),
   copySticker: (id: string, fileOnly: boolean) => invoke<void>("copy_sticker", { id, fileOnly }),
   prepareStickerDrag: (id: string, scale: number) => invoke<PreparedDrag>("prepare_sticker_drag", { id, scale }),
   startStickerDrag: (path: string, iconPath: string) => invoke<boolean>("start_sticker_drag", { path, iconPath }),

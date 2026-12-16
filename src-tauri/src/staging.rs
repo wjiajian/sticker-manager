@@ -1,9 +1,15 @@
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Duration, SystemTime},
 };
-use sticker_core::{ImportFailure, ImportReport};
+use sticker_core::{ImportFailure, ImportReport, ImportTarget};
 use tauri::{AppHandle, Emitter};
 use tempfile::TempDir;
 
@@ -193,6 +199,7 @@ pub async fn import(
     app: AppHandle,
     mut staged: Staged,
     ball: bool,
+    target: ImportTarget,
 ) -> Result<ImportReport, String> {
     if staged.paths.is_empty()
         && let Some(failure) = staged.failures.first()
@@ -200,7 +207,9 @@ pub async fn import(
         return Err(failure.message.clone());
     }
     let paths = std::mem::take(&mut staged.paths);
-    crate::imports::run_with_report(app, paths, ball, move |report| staged.amend(report)).await
+    let target = if ball { ImportTarget::Default } else { target };
+    crate::imports::run_with_report(app, paths, ball, target, move |report| staged.amend(report))
+        .await
 }
 pub fn sweep(root: &Path, now: SystemTime, max_age: Duration) {
     let Ok(entries) = fs::read_dir(root) else {
@@ -225,11 +234,19 @@ pub fn sweep(root: &Path, now: SystemTime, max_age: Duration) {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct DropPosition {
+    pub x: f64,
+    pub y: f64,
+}
+
 #[derive(Clone, serde::Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ExternalDrop {
-    Enter,
+    Enter { position: Option<DropPosition> },
+    Over { position: DropPosition },
     Leave,
+    Drop { id: u64, position: DropPosition },
     Receiving,
     ReceivingDone,
     Rejected { message: String },
@@ -238,9 +255,100 @@ pub enum ExternalDrop {
 pub fn emit(app: &AppHandle, event: ExternalDrop) {
     let _ = app.emit_to("main", "external-drop", event);
 }
-pub async fn complete(app: AppHandle, staged: Result<Staged, String>, ball: bool) {
+
+type PendingTargets = Arc<Mutex<HashMap<u64, mpsc::SyncSender<Option<ImportTarget>>>>>;
+
+#[derive(Default)]
+pub struct ExternalDropTargets {
+    next_id: AtomicU64,
+    pending: PendingTargets,
+}
+
+impl ExternalDropTargets {
+    pub fn request(&self, app: &AppHandle, position: DropPosition) -> DropTargetRequest {
+        let request = self.register();
+        emit(
+            app,
+            ExternalDrop::Drop {
+                id: request.id,
+                position,
+            },
+        );
+        request
+    }
+
+    fn register(&self) -> DropTargetRequest {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.pending.lock().unwrap().insert(id, tx);
+        DropTargetRequest {
+            id,
+            rx: Some(rx),
+            pending: self.pending.clone(),
+        }
+    }
+
+    pub fn resolve(&self, id: u64, target: Option<ImportTarget>) {
+        if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
+            let _ = tx.send(target);
+        }
+    }
+}
+
+pub struct DropTargetRequest {
+    id: u64,
+    rx: Option<mpsc::Receiver<Option<ImportTarget>>>,
+    pending: PendingTargets,
+}
+
+impl Drop for DropTargetRequest {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap().remove(&self.id);
+    }
+}
+
+impl DropTargetRequest {
+    pub async fn wait(mut self) -> Result<Option<ImportTarget>, String> {
+        let id = self.id;
+        let Some(rx) = self.rx.take() else {
+            return Err("无法确认拖放目标，请重试".into());
+        };
+        let result =
+            tauri::async_runtime::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5)))
+                .await
+                .map_err(|e| e.to_string())?;
+        self.pending.lock().unwrap().remove(&id);
+        match result {
+            Ok(target) => Ok(target),
+            Err(error) => {
+                crate::diagnostics::drop_diag!(
+                    "external drop target resolution failed id={id} error={error:?}"
+                );
+                Err("无法确认拖放目标，请重试".into())
+            }
+        }
+    }
+}
+
+pub async fn complete(
+    app: AppHandle,
+    staged: Result<Staged, String>,
+    ball: bool,
+    target: Option<DropTargetRequest>,
+) {
+    let resolved_target = match target {
+        Some(request) if !ball => match request.wait().await {
+            Ok(Some(target)) => target,
+            Ok(None) => return,
+            Err(message) => {
+                emit(&app, ExternalDrop::Failed { message });
+                return;
+            }
+        },
+        _ => ImportTarget::Default,
+    };
     let result = match staged {
-        Ok(staged) => import(app.clone(), staged, ball).await,
+        Ok(staged) => import(app.clone(), staged, ball, resolved_target).await,
         Err(e) => Err(e),
     };
     match result {
@@ -401,5 +509,30 @@ mod tests {
         second.add_bytes(TWO_FRAME_GIF).unwrap();
         let duplicate = library.import_paths(&second.finish().paths);
         assert_eq!((duplicate.added, duplicate.existing), (0, 1));
+    }
+
+    #[test]
+    fn external_drop_targets_resolves_and_cleans_up_on_drop() {
+        let targets = ExternalDropTargets::default();
+        let req1 = targets.register();
+        let req2 = targets.register();
+        let id1 = req1.id;
+        assert_ne!(id1, req2.id);
+        let expected = ImportTarget::Category { id: "cat-1".into() };
+        targets.resolve(id1, Some(expected.clone()));
+        assert_eq!(
+            req1.rx
+                .as_ref()
+                .unwrap()
+                .recv_timeout(Duration::from_millis(50))
+                .unwrap(),
+            Some(expected)
+        );
+        // 重复 resolve 不会报错
+        targets.resolve(id1, Some(ImportTarget::Uncategorized));
+        // 未等待也未解析的请求被 Drop 时（如平台接收初始化失败），自动从 pending 清理
+        drop(req2);
+        drop(req1);
+        assert!(targets.pending.lock().unwrap().is_empty());
     }
 }
