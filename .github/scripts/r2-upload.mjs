@@ -211,10 +211,19 @@ export async function headObject({ endpoint, bucket, key, ...options }) {
   return response.status === 404 ? null : response.headers;
 }
 
-/** GET 一个对象：不存在时返回 null，存在时返回内容和 ETag（服务端没给时为 null）。 */
+/** 去掉弱 ETag 的 W/ 前缀，避免经 Cloudflare 压缩后返回 W/"…" 导致条件写入 If-Match 恒返 412。 */
+function strongEtag(etag) {
+  if (!etag) return null;
+  const trimmed = etag.trim();
+  const normalized = trimmed.replace(/^W\//i, "");
+  return normalized || null;
+}
+
+/** GET 一个对象：不存在时返回 null，存在时返回内容和强 ETag（服务端没给时为 null）。 */
 export async function getObject({ endpoint, bucket, key, ...options }) {
-  const response = await sendSigned({ ...options, method: "GET", url: objectUrl(endpoint, bucket, key), key, action: "读取", accept: (status) => status === 200 || status === 404 });
-  return response.status === 404 ? null : { body: response.body, etag: response.headers.get("etag") };
+  // 要求 identity 编码，避免 Cloudflare 对 JSON 开启 gzip/br 压缩并把强 ETag 降级为弱 ETag。
+  const response = await sendSigned({ ...options, method: "GET", url: objectUrl(endpoint, bucket, key), key, action: "读取", headers: { "accept-encoding": "identity" }, accept: (status) => status === 200 || status === 404 });
+  return response.status === 404 ? null : { body: response.body, etag: strongEtag(response.headers.get("etag")) };
 }
 
 /** 清单里的每个下载地址都必须指向本次上传到 R2 的文件。 */

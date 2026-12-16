@@ -1,12 +1,7 @@
 name: 部署官网
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - website/**
-      - .github/workflows/deploy-website.yml
-  # 两个发版 workflow 结束时也会触发，让首屏显示新版本。
+  # 仅在发版 workflow 结束自动触发，或手动指定重新构建时运行。
   workflow_dispatch:
 
 concurrency:

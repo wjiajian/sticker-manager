@@ -308,6 +308,22 @@ test("retries network errors with exponential backoff", async () => {
   assert.deepEqual(delays, [100, 200]);
 });
 
+function stalledRequest(init) {
+  return new Promise((_, reject) => {
+    // AbortSignal.timeout() 的定时器是 unref 的；真实请求靠打开的 socket 保活事件循环，
+    // 这里用 ref 定时器模拟未结束的连接，避免 Windows 上事件循环在超时前提前退出。
+    const keepAlive = setTimeout(() => {}, 60_000);
+    init.signal.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(keepAlive);
+        reject(init.signal.reason);
+      },
+      { once: true },
+    );
+  });
+}
+
 test("a stalled request times out and is retried with a fresh signature", async () => {
   const signatures = [];
   const dates = [];
@@ -330,8 +346,7 @@ test("a stalled request times out and is retried with a fresh signature", async 
       signatures.push(init.headers.authorization);
       dates.push(init.headers["x-amz-date"]);
       if (signatures.length === 3) return Promise.resolve(new Response("", { status: 200 }));
-      // 模拟卡住的连接：只在超时后失败。
-      return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
+      return stalledRequest(init);
     },
   });
   assert.equal(signatures.length, 3);
@@ -358,7 +373,7 @@ test("gives up after every attempt times out", async () => {
       sleep: async () => {},
       fetchImpl: (url, init) => {
         calls++;
-        return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
+        return stalledRequest(init);
       },
     }),
     /上传 releases\/v1.2.3\/a.dmg 超时（10 毫秒）/,
@@ -691,5 +706,49 @@ test("CLI runs the staged release in two steps", async () => {
       assert.equal(manifests.status, 0, manifests.stderr);
       assert.deepEqual(puts(requests), [DMG_KEY, ARCHIVE_KEY, MANIFEST_KEY]);
     });
+  });
+});
+
+test("GET requests identity encoding and strips weak ETag prefix before If-Match", async () => {
+  const seen = [];
+  const strong = '"67fe9e12f56d1a81c66fb0c6c37d96a2"';
+  await withRelease(async ({ files }) => {
+    const uploaded = await uploadRelease({
+      files,
+      version: "1.2.3",
+      endpoint: "https://acct.r2.cloudflarestorage.com",
+      bucket: "bucket",
+      publicBaseUrl: PUBLIC,
+      credentials,
+      only: "manifests",
+      retryDelayMs: 0,
+      log: quiet,
+      fetchImpl: async (url, init) => {
+        const path = new URL(url).pathname;
+        seen.push({ method: init.method, path, headers: init.headers });
+        if (init.method === "GET" && path === MANIFEST_KEY) {
+          assert.equal(init.headers["accept-encoding"], "identity");
+          return new Response(JSON.stringify({ version: "1.2.2" }), {
+            status: 200,
+            headers: { etag: `W/${strong}` },
+          });
+        }
+        if (init.method === "HEAD") {
+          const filePath = files.find((f) => path.endsWith(f.split(/[\\/]/).pop()));
+          const bytes = readFileSync(filePath);
+          return new Response("", {
+            status: 200,
+            headers: { "x-amz-meta-sha256": sha256(bytes) },
+          });
+        }
+        if (init.method === "PUT" && path === MANIFEST_KEY) {
+          assert.equal(init.headers["if-match"], strong);
+          return new Response("", { status: 200 });
+        }
+        throw new Error(`unexpected ${init.method} ${path}`);
+      },
+    });
+    assert.deepEqual(uploaded, ["releases/latest/latest.json"]);
+    assert.ok(seen.some((r) => r.method === "PUT" && r.path === MANIFEST_KEY));
   });
 });
