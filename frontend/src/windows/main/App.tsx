@@ -5,6 +5,8 @@ import { SyncDetails } from "./SyncDetails";
 import { ExportBar } from "./ExportBar";
 import { useExportStore, useExportEvents } from "../../stores/export";
 import { ImportBar } from "./ImportBar";
+import { ImportCategoryConflictDialog } from "./ImportCategoryConflictDialog";
+import { InvalidCategoryImportDialog } from "./InvalidCategoryImportDialog";
 import { usePanelShortcut, usePanelShortcutEvents } from "../../lib/panelShortcut";
 import { ipc, type Sticker } from "../../lib/ipc";
 import { useLibraryChangedEvents, useStickerSearch, useStickers } from "../../lib/queries";
@@ -58,6 +60,7 @@ export function App() {
     return () => { void listening.then((unlisten) => unlisten(), () => {}); };
   }, []);
   const view = useUiStore((s) => s.view);
+  const setView = useUiStore((s) => s.setView);
   const searchQuery = useUiStore((s) => s.searchQuery);
   const typeFilter = useUiStore((s) => s.typeFilter);
   const sortOrder = useUiStore((s) => s.sortOrder);
@@ -88,6 +91,22 @@ export function App() {
       {preferences.open && <PreferencesDialog onClose={() => preferences.setOpen(false)} sync={sync.data} syncReadError={sync.error ? String(sync.error) : undefined} initialSection={preferences.initialSection}
         update={update.status} updateReadError={update.error ? String(update.error) : undefined} onShowUpdate={update.showDialog} />}
       {update.dialogOpen && <UpdateDialog status={update.status} onClose={update.closeDialog} />}
+      {importing.invalidPrompt && (
+        <InvalidCategoryImportDialog
+          prompt={importing.invalidPrompt}
+          onClose={importing.dismissInvalidPrompt}
+          onSwitchToAll={view === "all" && !searchQuery ? undefined : () => {
+            importing.dismissInvalidPrompt();
+            setView("all");
+          }}
+        />
+      )}
+      {importing.conflictPrompt && (
+        <ImportCategoryConflictDialog
+          prompt={importing.conflictPrompt}
+          onClose={importing.dismissConflictPrompt}
+        />
+      )}
       <TitleBar busy={busy} onChoose={choose} onPaste={importing.paste} sync={sync.data} onSync={(button) => openSync(button)} />
       {status && <div role="status" aria-atomic="true" className="max-h-24 shrink-0 overflow-y-auto whitespace-pre-line text-ink-secondary">
         <p className="px-6 py-2">{status}</p>

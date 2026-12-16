@@ -3,7 +3,10 @@ use crate::{
     clipboard::macos::{self, IMAGE_UTIS},
     diagnostics::drop_diag,
     drop_policy::{self, DragDecision},
-    staging::{self, ExternalDrop, Origin, Staging, StagingRoot},
+    staging::{
+        self, DropPosition, DropTargetRequest, ExternalDrop, ExternalDropTargets, Origin, Staging,
+        StagingRoot,
+    },
 };
 use objc2::{
     ClassType, exception, ffi,
@@ -50,6 +53,7 @@ struct ViewState {
     surface: Surface,
     session: Session,
     rejected: Option<isize>,
+    last_over: Option<(i32, i32)>,
 }
 thread_local! { static VIEWS: RefCell<HashMap<usize, ViewState>> = RefCell::new(HashMap::new()); }
 static ORIGINALS: OnceLock<[Option<Imp>; 6]> = OnceLock::new();
@@ -72,8 +76,29 @@ fn set(view: &AnyObject, session: Session) {
     VIEWS.with_borrow_mut(|views| {
         if let Some(v) = views.get_mut(&key(view)) {
             v.session = session;
+            if !matches!(session, Session::Native(..)) {
+                v.last_over = None;
+            }
         }
     });
+}
+fn position(view: &AnyObject, info: &Info) -> DropPosition {
+    let ns_view = unsafe { &*(view as *const AnyObject as *const NSView) };
+    let local = ns_view.convertPoint_fromView(info.draggingLocation(), None);
+    let y = if ns_view.isFlipped() {
+        local.y
+    } else {
+        ns_view.bounds().size.height - local.y
+    };
+    DropPosition { x: local.x, y }
+}
+fn should_emit_over(view: &AnyObject, pos: DropPosition) -> bool {
+    let bucket = (pos.x.round() as i32, pos.y.round() as i32);
+    VIEWS.with_borrow_mut(|views| {
+        views
+            .get_mut(&key(view))
+            .is_some_and(|v| v.last_over.replace(bucket) != Some(bucket))
+    })
 }
 fn guarded<T>(f: impl FnOnce() -> T) -> Option<T> {
     match catch_unwind(AssertUnwindSafe(|| exception::catch(AssertUnwindSafe(f)))) {
@@ -106,7 +131,7 @@ unsafe fn original_void(index: usize, view: &AnyObject, cmd: Sel, info: *const I
         unsafe { std::mem::transmute::<Imp, VoidImp>(imp)(view, cmd, info) };
     }
 }
-fn hover(app: &AppHandle, surface: Surface, active: bool) {
+fn hover(app: &AppHandle, surface: Surface, active: bool, position: Option<DropPosition>) {
     match surface {
         Surface::Ball => {
             let _ = crate::ball::external_drop(app, active);
@@ -114,7 +139,7 @@ fn hover(app: &AppHandle, surface: Surface, active: bool) {
         Surface::Main => staging::emit(
             app,
             if active {
-                ExternalDrop::Enter
+                ExternalDrop::Enter { position }
             } else {
                 ExternalDrop::Leave
             },
@@ -124,7 +149,7 @@ fn hover(app: &AppHandle, surface: Surface, active: bool) {
 fn entered(view: &AnyObject, info: &Info) -> Option<NSDragOperation> {
     let (app, surface, previous) = state(view)?;
     if matches!(previous, Session::Native(..)) {
-        hover(&app, surface, false);
+        hover(&app, surface, false, None);
     }
     let board = info.draggingPasteboard();
     let seq = info.draggingSequenceNumber();
@@ -161,7 +186,11 @@ fn entered(view: &AnyObject, info: &Info) -> Option<NSDragOperation> {
         }
         DragDecision::Native => {
             set(view, Session::Native(seq, op));
-            hover(&app, surface, true);
+            let pos = matches!(surface, Surface::Main).then(|| position(view, info));
+            if let Some(pos) = pos {
+                let _ = should_emit_over(view, pos);
+            }
+            hover(&app, surface, true, pos);
             Some(op)
         }
         DragDecision::Rejected(_) => {
@@ -194,13 +223,21 @@ unsafe extern "C-unwind" fn on_enter(view: &AnyObject, cmd: Sel, info: &Info) ->
 }
 unsafe extern "C-unwind" fn on_update(view: &AnyObject, cmd: Sel, info: &Info) -> NSDragOperation {
     guarded(|| {
-        let (_, _, session) = state(view)?;
+        let (app, surface, session) = state(view)?;
         if session.seq() != Some(info.draggingSequenceNumber()) {
             return entered(view, info)
                 .or_else(|| Some(unsafe { original_op(0, view, sel!(draggingEntered:), info) }));
         }
         match session {
-            Session::Native(_, op) => Some(op),
+            Session::Native(_, op) => {
+                if matches!(surface, Surface::Main) {
+                    let pos = position(view, info);
+                    if should_emit_over(view, pos) {
+                        staging::emit(&app, ExternalDrop::Over { position: pos });
+                    }
+                }
+                Some(op)
+            }
             Session::Rejected(_) => Some(NSDragOperation::empty()),
             _ => None,
         }
@@ -215,7 +252,7 @@ unsafe extern "C-unwind" fn on_exit(view: &AnyObject, cmd: Sel, info: *const Inf
         };
         set(view, Session::Idle);
         if matches!(session, Session::Native(..)) {
-            hover(&app, surface, false);
+            hover(&app, surface, false, None);
         }
         info.is_null() || !matches!(session, Session::Wry(_) | Session::Idle)
     }) != Some(true)
@@ -237,9 +274,13 @@ unsafe extern "C-unwind" fn on_perform(view: &AnyObject, cmd: Sel, info: &Info) 
         let (app, surface, session) = state(view)?;
         match session {
             Session::Native(..) => {
-                hover(&app, surface, false);
+                let target = matches!(surface, Surface::Main).then(|| {
+                    let pos = position(view, info);
+                    app.state::<ExternalDropTargets>().request(&app, pos)
+                });
+                hover(&app, surface, false, None);
                 let board = info.draggingPasteboard();
-                receive(app, surface, &board);
+                receive(app, surface, &board, target);
                 Some(Bool::YES)
             }
             Session::Rejected(_) => Some(Bool::NO),
@@ -295,7 +336,12 @@ impl PromiseTracker {
             .sum()
     }
 }
-fn receive(app: AppHandle, surface: Surface, board: &objc2_app_kit::NSPasteboard) {
+fn receive(
+    app: AppHandle,
+    surface: Surface,
+    board: &objc2_app_kit::NSPasteboard,
+    target: Option<DropTargetRequest>,
+) {
     let root = app.state::<StagingRoot>().0.clone();
     let ball = matches!(surface, Surface::Ball);
     let raw = macos::read_raw(board, IMAGE_UTIS);
@@ -303,7 +349,7 @@ fn receive(app: AppHandle, surface: Surface, board: &objc2_app_kit::NSPasteboard
     let mut staging = match staging {
         Ok(s) => s,
         Err(error) => {
-            tauri::async_runtime::spawn(staging::complete(app, Err(error), ball));
+            tauri::async_runtime::spawn(staging::complete(app, Err(error), ball, target));
             return;
         }
     };
@@ -445,7 +491,7 @@ fn receive(app: AppHandle, surface: Surface, board: &objc2_app_kit::NSPasteboard
                 if !ball {
                     staging::emit(&app, ExternalDrop::ReceivingDone);
                 }
-                staging::complete(app, staged, ball).await;
+                staging::complete(app, staged, ball, target).await;
             });
             return;
         }
@@ -460,7 +506,7 @@ fn receive(app: AppHandle, surface: Surface, board: &objc2_app_kit::NSPasteboard
         })
         .await
         .map_err(|e| e.to_string());
-        staging::complete(app, staged, ball).await;
+        staging::complete(app, staged, ball, target).await;
     });
 }
 fn replace(cls: &AnyClass) -> Result<(), String> {
@@ -599,6 +645,7 @@ pub fn install(window: &WebviewWindow, surface: Surface) -> Result<(), String> {
                             surface,
                             session: Session::Idle,
                             rejected: None,
+                            last_over: None,
                         },
                     );
                 });

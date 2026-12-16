@@ -5,8 +5,13 @@ export function failureCount(report: ImportReport) {
 }
 
 export function formatReport(report: ImportReport) {
-  let summary = `${report.cancelled ? "已取消：" : ""}新增 ${report.added} 张，${report.existing} 张已存在`;
-  if (report.restored) summary += `（其中恢复 ${report.restored} 张）`;
+  const prefix = `${report.cancelled ? "已取消：" : ""}${report.targetCategory ? `导入到「${report.targetCategory.name}」：` : ""}`;
+  let summary = `${prefix}新增 ${report.added} 张，${report.existing} 张已存在`;
+  const existingDetails: string[] = [];
+  if (report.restored) existingDetails.push(`恢复 ${report.restored} 张`);
+  if (report.categorizedExisting) existingDetails.push(`${report.categorizedExisting} 张已归入`);
+  if (existingDetails.length) summary += `（其中${existingDetails.join("，")}）`;
+  if (report.categoryConflicts?.length) summary += `，${report.categoryConflicts.length} 张已在其他分类`;
   if (report.skipped) summary += `，跳过 ${report.skipped} 项`;
   const failed = failureCount(report);
   if (failed) summary += `，${failed} 项导入失败`;

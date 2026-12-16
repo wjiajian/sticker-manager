@@ -65,14 +65,20 @@ pub fn ball_progress(app: &AppHandle) -> Option<String> {
     })
 }
 
-pub async fn run(app: AppHandle, paths: Vec<PathBuf>, ball: bool) -> Result<ImportReport, String> {
-    run_with_report(app, paths, ball, |_| {}).await
+pub async fn run(
+    app: AppHandle,
+    paths: Vec<PathBuf>,
+    ball: bool,
+    category_id: Option<String>,
+) -> Result<ImportReport, String> {
+    run_with_report(app, paths, ball, category_id, |_| {}).await
 }
 
 pub async fn run_with_report(
     app: AppHandle,
     paths: Vec<PathBuf>,
     ball: bool,
+    category_id: Option<String>,
     amend: impl FnOnce(&mut ImportReport) + Send + 'static,
 ) -> Result<ImportReport, String> {
     let jobs = app.state::<crate::jobs::LibraryJobs>();
@@ -85,9 +91,10 @@ pub async fn run_with_report(
         let library = handle.state::<Mutex<Library>>();
         let mut progress_event = Instant::now() - Duration::from_secs(1);
         let mut changed_event = Instant::now();
-        let mut report = sticker_core::import_paths_with_progress(
+        let mut report = sticker_core::import_paths_with_progress_into_category(
             &library,
             &paths,
+            category_id.as_deref(),
             &|| state.cancelled.load(Ordering::Relaxed),
             &mut |progress| {
                 if progress_event.elapsed() >= Duration::from_millis(150)
@@ -124,8 +131,13 @@ pub async fn run_with_report(
     *state.ball_started.lock().unwrap() = None;
     let _ = app.emit("import-status-changed", status.clone());
     drop(status);
-    crate::sync::local_changed(&app);
-    crate::commands::notify_library_changed(&app);
+    let rejected_only = result
+        .as_ref()
+        .is_ok_and(|report| !report.rejected_for_category.is_empty());
+    if !rejected_only {
+        crate::sync::local_changed(&app);
+        crate::commands::notify_library_changed(&app);
+    }
     result
 }
 

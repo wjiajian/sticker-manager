@@ -14,8 +14,9 @@ export function ImportBar({ status, error, clearError }: { status: ImportStatus 
   const trigger = useRef<HTMLButtonElement>(null);
   const closeChooser = useCallback((restore = false) => { setChoosing(false); if (restore) trigger.current?.focus(); }, []);
   const report = status?.report;
+  const rejectedOnly = !!report?.rejectedForCategory.length;
   const problem = error ?? status?.error ?? actionError;
-  if ((!status?.running && dismissed && !error && !actionError) || (!status?.running && !report && !problem)) return null;
+  if ((!status?.running && rejectedOnly && !problem) || (!status?.running && dismissed && !error && !actionError) || (!status?.running && !report && !problem)) return null;
   return <section aria-label="导入结果" className="relative shrink-0 border-b border-line bg-detail px-6 py-3 text-xs">
     {status?.running ? <div className="flex items-center gap-3">
       <span role="status" className="shrink-0">正在导入 {status.progress.processed}/{status.progress.total}</span>

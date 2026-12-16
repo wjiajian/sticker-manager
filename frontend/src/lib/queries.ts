@@ -86,6 +86,7 @@ export function useLibraryChangedEvents() {
 
 export function useImportStickers() {
   return useMutation({
-    mutationFn: ipc.importStickers,
+    mutationFn: ({ paths, categoryId = null }: { paths: string[]; categoryId?: string | null }) =>
+      ipc.importStickers(paths, categoryId),
   });
 }

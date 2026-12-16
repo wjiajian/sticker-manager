@@ -2,8 +2,8 @@
 use crate::{
     clipboard::{ClipboardRead, html},
     staging::{
-        self, ExternalDrop, MAX_BYTES, MAX_ITEMS, Origin, Staged, Staging, StagingRoot,
-        UNSUPPORTED_DROP,
+        self, DropPosition, ExternalDrop, ExternalDropTargets, MAX_BYTES, MAX_ITEMS, Origin,
+        Staged, Staging, StagingRoot, UNSUPPORTED_DROP,
     },
 };
 use serde::Serialize;
@@ -640,27 +640,21 @@ fn screen_point(pt: &POINTL) -> POINT {
     POINT { x: pt.x, y: pt.y }
 }
 
-fn client_position(root: HWND, pt: &POINTL) -> DragDropPosition {
+fn client_position(root: HWND, pt: &POINTL) -> DropPosition {
     let mut point = screen_point(pt);
     // SAFETY: `root` 为本应用主/面板窗口句柄，返回相对于窗口客户区左上角的物理像素坐标。
     let _ = unsafe { ScreenToClient(root, &mut point) };
-    DragDropPosition {
+    DropPosition {
         x: f64::from(point.x),
         y: f64::from(point.y),
     }
 }
 
 #[derive(Clone, Serialize)]
-struct DragDropPosition {
-    x: f64,
-    y: f64,
-}
-
-#[derive(Clone, Serialize)]
 struct DragDropPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     paths: Option<Vec<PathBuf>>,
-    position: DragDropPosition,
+    position: DropPosition,
 }
 
 #[implement(IDropTarget)]
@@ -757,7 +751,7 @@ impl IDropTarget_Impl for Target_Impl {
                 let app = self.app.clone();
                 let root = app.state::<StagingRoot>().0.clone();
                 receive_in_background(data, root, move |received| {
-                    tauri::async_runtime::spawn(staging::complete(app, received, true));
+                    tauri::async_runtime::spawn(staging::complete(app, received, true, None));
                 })
             });
         let final_effect = match result {
@@ -850,7 +844,12 @@ impl IDropTarget_Impl for WebviewDropTarget_Impl {
                     },
                 );
             }
-            Mode::Native => staging::emit(&self.app, ExternalDrop::Enter),
+            Mode::Native => staging::emit(
+                &self.app,
+                ExternalDrop::Enter {
+                    position: Some(client_position(self.root, pt)),
+                },
+            ),
             Mode::None if self.label == "main" && !supported && paths.is_empty() => staging::emit(
                 &self.app,
                 ExternalDrop::Rejected {
@@ -890,7 +889,9 @@ impl IDropTarget_Impl for WebviewDropTarget_Impl {
                 if chosen == DROPEFFECT_NONE {
                     ExternalDrop::Leave
                 } else {
-                    ExternalDrop::Enter
+                    ExternalDrop::Over {
+                        position: client_position(self.root, pt),
+                    }
                 },
             );
         }
@@ -942,6 +943,10 @@ impl IDropTarget_Impl for WebviewDropTarget_Impl {
                 }
             }
             self.leave();
+            let target = self
+                .app
+                .state::<ExternalDropTargets>()
+                .request(&self.app, client_position(self.root, pt));
             staging::emit(&self.app, ExternalDrop::Receiving);
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let result = data
@@ -953,7 +958,12 @@ impl IDropTarget_Impl for WebviewDropTarget_Impl {
                     let root = app.state::<StagingRoot>().0.clone();
                     receive_in_background(data, root, move |received| {
                         finish_receiving(&app, &done);
-                        tauri::async_runtime::spawn(staging::complete(app, received, false));
+                        tauri::async_runtime::spawn(staging::complete(
+                            app,
+                            received,
+                            false,
+                            Some(target),
+                        ));
                     })
                 });
             if let Err(message) = result {

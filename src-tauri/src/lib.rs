@@ -110,6 +110,7 @@ pub fn run() {
                 .join(&app.config().identifier)
                 .join("staging");
             app.manage(staging::StagingRoot(staging.clone()));
+            app.manage(staging::ExternalDropTargets::default());
             tauri::async_runtime::spawn_blocking(move || {
                 staging::sweep(
                     &staging,
@@ -181,6 +182,7 @@ pub fn run() {
             commands::set_sticker_name,
             commands::set_sticker_caption,
             commands::import_stickers,
+            commands::resolve_external_drop,
             clipboard::import_clipboard,
             commands::import_status,
             commands::cancel_import,
